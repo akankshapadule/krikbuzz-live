@@ -1,0 +1,161 @@
+import type {
+  AskMatchResponse,
+  AuthResponse,
+  BallEvent,
+  ChatMessage,
+  HealthResponse,
+  LeaderboardEntry,
+  MatchSummary,
+  PredictionBucket,
+  PredictionRecord,
+  ReplayBallsResponse,
+  SimulateBallRequest,
+} from '../types/contract';
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+
+async function requestJson<T>(
+  path: string,
+  options: RequestInit & { token?: string | null; timeoutMs?: number } = {}
+): Promise<T> {
+  const { token, timeoutMs = 8000, headers, ...rest } = options;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(`${API_BASE}${path}`, {
+      ...rest,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(headers ?? {}),
+      },
+    });
+
+    const contentType = response.headers.get('content-type') ?? '';
+    const isJson = contentType.includes('application/json');
+    const payload = isJson ? await response.json() : null;
+
+    if (!response.ok) {
+      const msg =
+        (payload && typeof payload === 'object' && 'error' in payload && String(payload.error)) ||
+        (payload && typeof payload === 'object' && 'message' in payload && String(payload.message)) ||
+        `Request failed with status ${response.status}`;
+      throw new ApiError(msg, response.status);
+    }
+
+    if (!isJson) {
+      // Static SPA fallback returned HTML — backend endpoint is not mounted yet
+      throw new ApiError('Backend API endpoint not available', 404, 'BACKEND_UNAVAILABLE');
+    }
+
+    return payload as T;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/**
+ * Mandatory backend API contract client.
+ * Every endpoint matches the Krikbuzz Live specification verbatim.
+ */
+export const apiClient = {
+  health(): Promise<HealthResponse> {
+    return requestJson<HealthResponse>('/api/health', { timeoutMs: 2500 });
+  },
+
+  signup(body: { email: string; password: string; name: string }): Promise<AuthResponse> {
+    return requestJson<AuthResponse>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  login(body: { email: string; password: string }): Promise<AuthResponse> {
+    return requestJson<AuthResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  getMatches(): Promise<{ matches: MatchSummary[] } | MatchSummary[]> {
+    return requestJson<{ matches: MatchSummary[] } | MatchSummary[]>('/api/matches');
+  },
+
+  getBalls(matchId: string, since = 0): Promise<ReplayBallsResponse> {
+    const qs = new URLSearchParams({ since: String(since) }).toString();
+    return requestJson<ReplayBallsResponse>(`/api/matches/${encodeURIComponent(matchId)}/balls?${qs}`);
+  },
+
+  submitPrediction(
+    matchId: string,
+    body: { innings: 1 | 2; over: number; bucket: PredictionBucket },
+    token: string
+  ): Promise<{ prediction: PredictionRecord }> {
+    return requestJson<{ prediction: PredictionRecord }>(
+      `/api/matches/${encodeURIComponent(matchId)}/predictions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        token,
+      }
+    );
+  },
+
+  getLeaderboard(matchId: string): Promise<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]> {
+    return requestJson<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]>(
+      `/api/matches/${encodeURIComponent(matchId)}/leaderboard`
+    );
+  },
+
+  sendChat(
+    matchId: string,
+    body: { text: string },
+    token: string
+  ): Promise<{ message: ChatMessage }> {
+    return requestJson<{ message: ChatMessage }>(
+      `/api/matches/${encodeURIComponent(matchId)}/chat`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        token,
+      }
+    );
+  },
+
+  askMatch(matchId: string, body: { question: string }): Promise<AskMatchResponse> {
+    return requestJson<AskMatchResponse>(`/api/matches/${encodeURIComponent(matchId)}/ask`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      timeoutMs: 12000,
+    });
+  },
+
+  simulateBall(
+    matchId: string,
+    body: SimulateBallRequest,
+    token: string
+  ): Promise<{ ball: BallEvent }> {
+    return requestJson<{ ball: BallEvent }>(
+      `/api/matches/${encodeURIComponent(matchId)}/simulate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        token,
+      }
+    );
+  },
+};

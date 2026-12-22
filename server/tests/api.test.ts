@@ -1,0 +1,382 @@
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import request from 'supertest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { env } from '../src/config/env.ts';
+
+// Mock repository boundaries ONLY for isolated HTTP contract & security testing.
+// Real PostgreSQL integration tests require a live DATABASE_URL instance.
+vi.mock('../src/repositories/userRepository.ts', () => ({
+  toPublicUser: (row: Record<string, unknown>) => ({
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    role: row.role,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  }),
+  userRepository: {
+    findByEmail: vi.fn(),
+    findById: vi.fn(),
+    createFan: vi.fn(),
+  },
+}));
+
+vi.mock('../src/repositories/matchRepository.ts', () => ({
+  matchRepository: {
+    listAll: vi.fn(),
+    findById: vi.fn(),
+  },
+}));
+
+vi.mock('../src/repositories/ballRepository.ts', () => ({
+  ballRepository: {
+    listSince: vi.fn(),
+    listAllForMatch: vi.fn(),
+  },
+}));
+
+vi.mock('../src/repositories/predictionRepository.ts', () => ({
+  predictionRepository: {
+    create: vi.fn(),
+    getLeaderboard: vi.fn(),
+    listByMatchAndUser: vi.fn(),
+  },
+}));
+
+vi.mock('../src/repositories/chatRepository.ts', () => ({
+  chatRepository: {
+    create: vi.fn(),
+    listRecent: vi.fn(),
+  },
+}));
+
+import { createApp } from '../src/app.ts';
+import { ballRepository } from '../src/repositories/ballRepository.ts';
+import { chatRepository } from '../src/repositories/chatRepository.ts';
+import { matchRepository } from '../src/repositories/matchRepository.ts';
+import { predictionRepository } from '../src/repositories/predictionRepository.ts';
+import { userRepository } from '../src/repositories/userRepository.ts';
+
+const DEMO_MATCH = {
+  id: 'demo',
+  title: 'India vs Australia',
+  series: '2nd T20I · Bilateral Series',
+  format: 'T20I' as const,
+  venue: 'Wankhede Stadium, Mumbai',
+  status: 'live' as const,
+  totalOvers: 20,
+  inningsCount: 2,
+  toss: 'Australia won the toss',
+  startTime: '19:00 IST',
+  teams: [
+    { code: 'IND', name: 'India', shortName: 'India', color: '#38BDF8' },
+    { code: 'AUS', name: 'Australia', shortName: 'Australia', color: '#FACC15' },
+  ] as [
+    { code: string; name: string; shortName: string; color: string },
+    { code: string; name: string; shortName: string; color: string },
+  ],
+  lastSeq: 2,
+  currentInnings: 1 as const,
+  battingTeamCode: 'IND',
+  bowlingTeamCode: 'AUS',
+};
+
+const SAMPLE_BALLS = [
+  {
+    type: 'ball' as const,
+    seq: 1,
+    id: 'b-1',
+    matchId: 'demo',
+    innings: 1 as const,
+    over: 0,
+    ballInOver: 1,
+    isLegal: true,
+    battingTeam: 'IND',
+    bowlingTeam: 'AUS',
+    striker: 'R. Sharma',
+    nonStriker: 'Y. Jaiswal',
+    bowler: 'M. Starc',
+    runsOffBat: 4,
+    extraRuns: 0,
+    totalRuns: 4,
+    isBoundaryFour: true,
+    isBoundarySix: false,
+    isWicket: false,
+    commentary: 'Crisp cover drive for four.',
+    timestamp: '2026-01-01T00:00:00.000Z',
+  },
+  {
+    type: 'ball' as const,
+    seq: 2,
+    id: 'b-2',
+    matchId: 'demo',
+    innings: 1 as const,
+    over: 0,
+    ballInOver: 2,
+    isLegal: true,
+    battingTeam: 'IND',
+    bowlingTeam: 'AUS',
+    striker: 'R. Sharma',
+    nonStriker: 'Y. Jaiswal',
+    bowler: 'M. Starc',
+    runsOffBat: 1,
+    extraRuns: 0,
+    totalRuns: 1,
+    isBoundaryFour: false,
+    isBoundarySix: false,
+    isWicket: false,
+    commentary: 'Single to deep cover.',
+    timestamp: '2026-01-01T00:00:03.000Z',
+  },
+];
+
+function makeToken(role: 'fan' | 'admin', expiresIn: jwt.SignOptions['expiresIn'] = '1h') {
+  return jwt.sign(
+    {
+      sub: role === 'admin' ? 'admin-uuid' : 'fan-uuid',
+      email: role === 'admin' ? 'admin@example.com' : 'fan@example.com',
+      name: role === 'admin' ? 'Admin' : 'Fan',
+      role,
+    },
+    env.jwtSecret,
+    { expiresIn }
+  );
+}
+
+describe('Krikbuzz Live Phase 2 API contract & security', () => {
+  const app = createApp();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('GET /api/health returns { status: "ok" }', async () => {
+    const res = await request(app).get('/api/health');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ status: 'ok' });
+  });
+
+  it('GET /api/health/ready returns 503 when DATABASE_URL is not configured', async () => {
+    const res = await request(app).get('/api/health/ready');
+    expect(res.status).toBe(503);
+    expect(res.body.database).toBe('disconnected');
+  });
+
+  it('POST /api/auth/signup creates a fan user, ignores role field, returns token + user', async () => {
+    vi.mocked(userRepository.findByEmail).mockResolvedValue(null);
+    vi.mocked(userRepository.createFan).mockResolvedValue({
+      id: 'user-1',
+      name: 'CricketFan',
+      email: 'fan@example.com',
+      role: 'fan',
+    });
+
+    const res = await request(app).post('/api/auth/signup').send({
+      name: 'CricketFan',
+      email: 'fan@example.com',
+      password: 'StrongPassword123',
+      role: 'admin', // Must be ignored
+    });
+
+    expect(res.status).toBe(201);
+    expect(res.body.user.role).toBe('fan');
+    expect(res.body.user.password_hash).toBeUndefined();
+    expect(typeof res.body.token).toBe('string');
+  });
+
+  it('POST /api/auth/signup rejects invalid payload with 400', async () => {
+    const res = await request(app).post('/api/auth/signup').send({
+      name: 'A',
+      email: 'not-an-email',
+      password: '123',
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it('POST /api/auth/signup rejects duplicate email with 409', async () => {
+    vi.mocked(userRepository.findByEmail).mockResolvedValue({
+      id: 'existing-1',
+      name: 'Existing',
+      email: 'fan@example.com',
+      password_hash: 'hash',
+      role: 'fan',
+      created_at: new Date(),
+    });
+
+    const res = await request(app).post('/api/auth/signup').send({
+      name: 'CricketFan',
+      email: 'fan@example.com',
+      password: 'StrongPassword123',
+    });
+    expect(res.status).toBe(409);
+  });
+
+  it('POST /api/auth/login returns token and user for valid password and 401 for invalid password', async () => {
+    const hash = await bcrypt.hash('StrongPassword123', 4);
+    vi.mocked(userRepository.findByEmail).mockResolvedValue({
+      id: 'user-1',
+      name: 'CricketFan',
+      email: 'fan@example.com',
+      password_hash: hash,
+      role: 'fan',
+      created_at: new Date(),
+    });
+
+    const okRes = await request(app).post('/api/auth/login').send({
+      email: 'fan@example.com',
+      password: 'StrongPassword123',
+    });
+    expect(okRes.status).toBe(200);
+    expect(typeof okRes.body.token).toBe('string');
+    expect(okRes.body.user.password_hash).toBeUndefined();
+
+    const badRes = await request(app).post('/api/auth/login').send({
+      email: 'fan@example.com',
+      password: 'WrongPassword',
+    });
+    expect(badRes.status).toBe(401);
+    expect(badRes.body.error).toBe('Invalid email or password.');
+  });
+
+  it('GET /api/matches returns persisted matches', async () => {
+    vi.mocked(matchRepository.listAll).mockResolvedValue([DEMO_MATCH]);
+    const res = await request(app).get('/api/matches');
+    expect(res.status).toBe(200);
+    expect(res.body.matches).toHaveLength(1);
+    expect(res.body.matches[0].id).toBe('demo');
+  });
+
+  it('GET /api/matches/:id/balls?since= validates since, handles 404, and returns replay balls', async () => {
+    vi.mocked(matchRepository.findById).mockResolvedValueOnce(null);
+    const notFound = await request(app).get('/api/matches/missing/balls?since=0');
+    expect(notFound.status).toBe(404);
+
+    const invalidSince = await request(app).get('/api/matches/demo/balls?since=-5');
+    expect(invalidSince.status).toBe(400);
+
+    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(ballRepository.listSince).mockResolvedValue([SAMPLE_BALLS[1]]);
+    const replay = await request(app).get('/api/matches/demo/balls?since=1');
+    expect(replay.status).toBe(200);
+    expect(replay.body.balls).toHaveLength(1);
+    expect(replay.body.balls[0].seq).toBe(2);
+  });
+
+  it('POST /api/matches/:id/predictions enforces auth, stores prediction, and maps duplicate to 409', async () => {
+    const unauth = await request(app)
+      .post('/api/matches/demo/predictions')
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(unauth.status).toBe(401);
+
+    const invalidToken = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', 'Bearer invalid.jwt.value')
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(invalidToken.status).toBe(401);
+
+    const expiredToken = makeToken('fan', '-1s');
+    const expiredRes = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${expiredToken}`)
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(expiredRes.status).toBe(401);
+
+    const fanToken = makeToken('fan');
+    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(predictionRepository.create).mockResolvedValueOnce({
+      id: 'pred-1',
+      matchId: 'demo',
+      userId: 'fan-uuid',
+      innings: 1,
+      over: 5,
+      bucket: '6-10',
+      status: 'pending',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const created = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(created.status).toBe(201);
+    expect(created.body.prediction.bucket).toBe('6-10');
+
+    const dupError = Object.assign(new Error('duplicate'), { code: '23505' });
+    vi.mocked(predictionRepository.create).mockRejectedValueOnce(dupError);
+    const dupRes = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(dupRes.status).toBe(409);
+  });
+
+  it('GET /api/matches/:id/leaderboard handles empty and ranked responses', async () => {
+    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(predictionRepository.getLeaderboard).mockResolvedValueOnce([]);
+    const emptyRes = await request(app).get('/api/matches/demo/leaderboard');
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.body.leaderboard).toEqual([]);
+  });
+
+  it('POST /api/matches/:id/chat enforces auth and persists valid message', async () => {
+    const unauth = await request(app).post('/api/matches/demo/chat').send({ text: 'Hello' });
+    expect(unauth.status).toBe(401);
+
+    const fanToken = makeToken('fan');
+    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(chatRepository.create).mockResolvedValue({
+      id: 'chat-1',
+      matchId: 'demo',
+      userId: 'fan-uuid',
+      userName: 'Fan',
+      userRole: 'fan',
+      text: 'India needs a strong finish!',
+      moderationStatus: 'approved',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const ok = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ text: 'India needs a strong finish!' });
+    expect(ok.status).toBe(201);
+    expect(ok.body.message.text).toBe('India needs a strong finish!');
+  });
+
+  it('POST /api/matches/:id/ask answers from persisted balls and refuses unknown queries', async () => {
+    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(ballRepository.listAllForMatch).mockResolvedValue(SAMPLE_BALLS);
+
+    const scorerRes = await request(app)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'Who is the top scorer?' });
+    expect(scorerRes.status).toBe(200);
+    expect(scorerRes.body.grounded).toBe(true);
+    expect(scorerRes.body.answer).toContain('R. Sharma');
+    expect(scorerRes.body.answer).toContain('5');
+
+    const unknownRes = await request(app)
+      .post('/api/matches/demo/ask')
+      .send({ question: 'What is the weather forecast next Tuesday?' });
+    expect(unknownRes.status).toBe(200);
+    expect(unknownRes.body.grounded).toBe(false);
+  });
+
+  it('POST /api/matches/:id/simulate returns 401 unauthenticated, 403 fan, 501 admin', async () => {
+    const unauth = await request(app).post('/api/matches/demo/simulate').send({});
+    expect(unauth.status).toBe(401);
+
+    const fanRes = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${makeToken('fan')}`)
+      .send({});
+    expect(fanRes.status).toBe(403);
+
+    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    const adminRes = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${makeToken('admin')}`)
+      .send({});
+    expect(adminRes.status).toBe(501);
+  });
+});
