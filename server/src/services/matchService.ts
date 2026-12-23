@@ -13,6 +13,7 @@ import { commentaryRepository } from '../repositories/commentaryRepository.ts';
 import { matchRepository } from '../repositories/matchRepository.ts';
 import { predictionRepository } from '../repositories/predictionRepository.ts';
 import { commentaryService } from './commentaryService.ts';
+import { geminiQuota } from './geminiQuota.ts';
 import { buildScoreboardSnapshot, planNextDelivery } from './cricketSimulator.ts';
 import { evaluateOverLifecycleAfterBall } from './predictionEngine.ts';
 import type {
@@ -376,6 +377,7 @@ export const matchService = {
         );
       }
     } else if (committed.result.action === 'reset') {
+      geminiQuota.resetMatchCommentaryBudget(committed.result.match.id);
       publishCommittedReset(committed.result.match, committed.result.scoreboard);
     }
 

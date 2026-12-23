@@ -308,18 +308,42 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   return getPool().query<T>(text, params);
 }
 
+export interface PoolStats {
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+}
+
+export function getPoolStats(): PoolStats | null {
+  if (!pool) return null;
+  return {
+    totalCount: pool.totalCount,
+    idleCount: pool.idleCount,
+    waitingCount: pool.waitingCount,
+  };
+}
+
 export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await getPool().connect();
+  let rollbackErr: Error | undefined;
   try {
     await client.query('BEGIN');
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
   } catch (error) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbError) {
+      rollbackErr = rbError instanceof Error ? rbError : new Error('Transaction rollback failed');
+      console.error(
+        '[db] Transaction rollback failed; discarding client:',
+        JSON.stringify(extractErrorDetails(rollbackErr))
+      );
+    }
     throw error;
   } finally {
-    client.release();
+    client.release(rollbackErr);
   }
 }
 

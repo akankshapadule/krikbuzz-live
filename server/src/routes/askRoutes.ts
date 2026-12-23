@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { askController } from '../controllers/askController.ts';
+import { askLimiter } from '../middleware/rateLimiter.ts';
 import { validateBody } from '../middleware/validate.ts';
 
 const AskSchema = z.object({
@@ -9,4 +10,4 @@ const AskSchema = z.object({
 
 export const askRoutes = Router();
 
-askRoutes.post('/:id/ask', validateBody(AskSchema), askController.ask);
+askRoutes.post('/:id/ask', askLimiter, validateBody(AskSchema), askController.ask);

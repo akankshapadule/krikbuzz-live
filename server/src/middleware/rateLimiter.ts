@@ -24,3 +24,13 @@ export const chatLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Rate limit reached: maximum 5 messages every 10 seconds.' },
 });
+
+export const askLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 12,
+  keyGenerator: (req) => req.user?.id ?? ipKeyGenerator(req.ip ?? '127.0.0.1'),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many Ask the Match questions. Please wait a minute and try again.' },
+});
+

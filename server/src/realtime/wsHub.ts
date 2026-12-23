@@ -23,6 +23,7 @@ interface QueuedLiveEvent {
 interface SubscribedClient {
   socket: WebSocket;
   matchId: string;
+  clientIp: string;
   replaying: boolean;
   lastSentSeq: number;
   liveQueue: QueuedLiveEvent[];
@@ -30,15 +31,36 @@ interface SubscribedClient {
   isAlive: boolean;
 }
 
+export interface WsHubLimits {
+  maxConnections?: number;
+  maxConnectionsPerIp?: number;
+}
+
 export interface MatchWsHub extends CommittedDeliveryPublisher {
   close(): Promise<void>;
   getSubscriberCount(matchId?: string): number;
 }
 
+const MATCH_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const REPLAY_BATCH_SIZE = 1000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const MAX_REPLAY_QUEUE = 500;
 const MAX_BUFFERED_BYTES = 1024 * 1024; // 1 MiB backpressure ceiling per client
+const DEFAULT_MAX_WS_CONNECTIONS = 500;
+const DEFAULT_MAX_WS_CONNECTIONS_PER_IP = 60;
+const CLOSE_FORCE_TERMINATE_MS = 2_000;
+
+function extractClientIp(headers: Record<string, string | string[] | undefined>, remoteAddress?: string): string {
+  const forwarded = headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim().length > 0) {
+    // Behind a single trusted reverse proxy, the rightmost entry is proxy-appended.
+    const parts = forwarded.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
+  }
+  return remoteAddress ?? 'unknown';
+}
 
 function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
   if (!origin) return true;
@@ -67,22 +89,38 @@ function safeSend(socket: WebSocket, payload: WebSocketInboundMessage): boolean 
 
 export function attachMatchWebSocketHub(
   httpServer: HttpServer,
-  allowedOrigins: string[] = env.clientOrigins
+  allowedOrigins: string[] = env.clientOrigins,
+  limits: WsHubLimits = {}
 ): MatchWsHub {
+  const maxConnections = limits.maxConnections ?? DEFAULT_MAX_WS_CONNECTIONS;
+  const maxConnectionsPerIp = limits.maxConnectionsPerIp ?? DEFAULT_MAX_WS_CONNECTIONS_PER_IP;
+
+  const rooms = new Map<string, Set<SubscribedClient>>();
+  const connectionsByIp = new Map<string, number>();
+  const resetEpochs = new Map<string, number>();
+  let totalConnections = 0;
+
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws',
     maxPayload: 16 * 1024,
-    verifyClient: ({ origin }, callback) => {
-      if (isOriginAllowed(origin, allowedOrigins)) {
-        callback(true);
+    verifyClient: ({ origin, req }, callback) => {
+      if (!isOriginAllowed(origin, allowedOrigins)) {
+        callback(false, 403, 'Origin not permitted by WebSocket policy.');
         return;
       }
-      callback(false, 403, 'Origin not permitted by WebSocket policy.');
+      if (totalConnections >= maxConnections) {
+        callback(false, 503, 'WebSocket server capacity reached.');
+        return;
+      }
+      const clientIp = extractClientIp(req.headers, req.socket.remoteAddress);
+      if ((connectionsByIp.get(clientIp) ?? 0) >= maxConnectionsPerIp) {
+        callback(false, 429, 'Too many WebSocket connections from this IP.');
+        return;
+      }
+      callback(true);
     },
   });
-
-  const rooms = new Map<string, Set<SubscribedClient>>();
 
   const addClient = (client: SubscribedClient) => {
     let set = rooms.get(client.matchId);
@@ -90,15 +128,26 @@ export function attachMatchWebSocketHub(
       set = new Set();
       rooms.set(client.matchId, set);
     }
-    set.add(client);
+    if (!set.has(client)) {
+      set.add(client);
+      totalConnections += 1;
+      connectionsByIp.set(client.clientIp, (connectionsByIp.get(client.clientIp) ?? 0) + 1);
+    }
   };
 
   const removeClient = (client: SubscribedClient) => {
     const set = rooms.get(client.matchId);
-    if (!set) return;
+    if (!set || !set.has(client)) return;
     set.delete(client);
     if (set.size === 0) {
       rooms.delete(client.matchId);
+    }
+    totalConnections = Math.max(0, totalConnections - 1);
+    const nextIpCount = (connectionsByIp.get(client.clientIp) ?? 1) - 1;
+    if (nextIpCount <= 0) {
+      connectionsByIp.delete(client.clientIp);
+    } else {
+      connectionsByIp.set(client.clientIp, nextIpCount);
     }
   };
 
@@ -131,9 +180,9 @@ export function attachMatchWebSocketHub(
     }
 
     const matchId = (parsedUrl.searchParams.get('matchId') ?? '').trim();
-    if (!matchId || matchId.length > 64) {
-      safeSend(socket, { type: 'error', message: 'Query parameter matchId is required.' });
-      socket.close(1008, 'Missing matchId');
+    if (!MATCH_ID_PATTERN.test(matchId)) {
+      safeSend(socket, { type: 'error', message: 'Query parameter matchId is invalid.' });
+      socket.close(1008, 'Invalid matchId');
       return;
     }
 
@@ -164,9 +213,18 @@ export function attachMatchWebSocketHub(
       commentarySinceSeq = parsedCommentarySince;
     }
 
+    const clientIp = extractClientIp(req.headers, req.socket.remoteAddress);
+    if (totalConnections >= maxConnections || (connectionsByIp.get(clientIp) ?? 0) >= maxConnectionsPerIp) {
+      safeSend(socket, { type: 'error', message: 'WebSocket connection limit reached.' });
+      socket.close(1013, 'Connection limit reached');
+      return;
+    }
+
+    const startResetEpoch = resetEpochs.get(matchId) ?? 0;
     const client: SubscribedClient = {
       socket,
       matchId,
+      clientIp,
       replaying: true,
       lastSentSeq: sinceSeq,
       liveQueue: [],
@@ -232,6 +290,16 @@ export function attachMatchWebSocketHub(
         }
         const currentScoreboard = buildScoreboardSnapshot(latestMatch, snapshotBalls);
 
+        const resetOccurredMidReplay = (resetEpochs.get(matchId) ?? 0) !== startResetEpoch;
+        const effectiveReplayed = resetOccurredMidReplay ? [] : replayed;
+        const effectiveScoreboard = resetOccurredMidReplay
+          ? buildScoreboardSnapshot(latestMatch, [])
+          : currentScoreboard;
+        if (resetOccurredMidReplay) {
+          effectiveSinceSeq = 0;
+          rolledOver = true;
+        }
+
         if (rolledOver) {
           safeSend(socket, {
             type: 'match_reset',
@@ -246,11 +314,11 @@ export function attachMatchWebSocketHub(
           type: 'replay_start',
           matchId,
           fromSeq: effectiveSinceSeq,
-          count: replayed.length,
+          count: effectiveReplayed.length,
         });
 
         let maxReplaySeq = effectiveSinceSeq;
-        for (const ball of replayed) {
+        for (const ball of effectiveReplayed) {
           if (ball.seq > maxReplaySeq) {
             safeSend(socket, ball);
             maxReplaySeq = ball.seq;
@@ -270,7 +338,7 @@ export function attachMatchWebSocketHub(
           type: 'match_state',
           matchId,
           match: latestMatch,
-          scoreboard: currentScoreboard,
+          scoreboard: effectiveScoreboard,
         });
 
         // Flush any live deliveries committed while replay was running (strictly ascending, deduped)
@@ -312,10 +380,13 @@ export function attachMatchWebSocketHub(
               removeClient(client);
               return;
             }
+            const missedCeiling = resetOccurredMidReplay
+              ? client.lastSentSeq
+              : Math.max(currentMaxSeq, client.lastSentSeq);
             for (const entry of missedCommentary) {
               if (
                 entry.matchId === matchId &&
-                entry.ballSeq <= Math.max(currentMaxSeq, client.lastSentSeq) &&
+                entry.ballSeq <= missedCeiling &&
                 !sentCommentarySeqs.has(entry.ballSeq)
               ) {
                 safeSend(socket, { type: 'commentary', matchId, commentary: entry });
@@ -335,8 +406,16 @@ export function attachMatchWebSocketHub(
           return;
         }
 
+        const commentaryCeiling = resetOccurredMidReplay
+          ? client.lastSentSeq
+          : Math.max(currentMaxSeq, client.lastSentSeq);
         const pendingCommentary = client.commentaryQueue
-          .filter((entry) => entry.matchId === matchId && !sentCommentarySeqs.has(entry.ballSeq))
+          .filter(
+            (entry) =>
+              entry.matchId === matchId &&
+              entry.ballSeq <= commentaryCeiling &&
+              !sentCommentarySeqs.has(entry.ballSeq)
+          )
           .sort((a, b) => a.ballSeq - b.ballSeq);
         client.commentaryQueue = [];
         for (const entry of pendingCommentary) {
@@ -419,6 +498,7 @@ export function attachMatchWebSocketHub(
   };
 
   const publishReset = (match: MatchSummary, scoreboard: ScoreboardSnapshot) => {
+    resetEpochs.set(match.id, (resetEpochs.get(match.id) ?? 0) + 1);
     const set = rooms.get(match.id);
     if (!set || set.size === 0) return;
 
@@ -510,8 +590,10 @@ export function attachMatchWebSocketHub(
     },
     close(): Promise<void> {
       clearInterval(heartbeat);
+      const activeSockets: WebSocket[] = [];
       for (const set of rooms.values()) {
         for (const client of set) {
+          activeSockets.push(client.socket);
           try {
             client.socket.close(1001, 'Server shutting down');
           } catch {
@@ -520,8 +602,25 @@ export function attachMatchWebSocketHub(
         }
       }
       rooms.clear();
+      connectionsByIp.clear();
+      totalConnections = 0;
+      const forceTimer = setTimeout(() => {
+        for (const s of activeSockets) {
+          if (s.readyState !== WebSocket.CLOSED) {
+            try {
+              s.terminate();
+            } catch {
+              // ignore terminate error
+            }
+          }
+        }
+      }, CLOSE_FORCE_TERMINATE_MS);
+      forceTimer.unref();
       return new Promise((resolve) => {
-        wss.close(() => resolve());
+        wss.close(() => {
+          clearTimeout(forceTimer);
+          resolve();
+        });
       });
     },
   };
