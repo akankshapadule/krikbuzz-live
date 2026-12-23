@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   appendAskHistoryItem,
+  buildAskHistoryKey,
   clearAskHistoryForMatch,
   createAskHistoryItem,
   getAskHistoryForMatch,
+  isSessionStorageAvailable,
   loadAskHistoryFromSession,
   saveAskHistoryToSession,
+  summarizeAskHistoryKeys,
   type AskHistoryMap,
 } from '../domain/askHistory';
 import { computeMatchState, mergeBallsBySeq, scorePredictionBucket } from '../domain/cricket';
@@ -21,6 +24,7 @@ import {
 } from '../services/previewData';
 import { storage } from '../services/storage';
 import type {
+  AskDebugInfo,
   AskMatchResponse,
   BallEvent,
   ChatMessage,
@@ -92,6 +96,12 @@ export function useMatchCentre() {
   const [askHistoryByKey, setAskHistoryByKey] = useState<AskHistoryMap>(() =>
     loadAskHistoryFromSession()
   );
+  const [askLastSavedAt, setAskLastSavedAt] = useState<string | null>(null);
+  const [askLastWriteStatus, setAskLastWriteStatus] = useState<string>('initial');
+  const askHistoryRef = useRef<AskHistoryMap>(askHistoryByKey);
+  useEffect(() => {
+    askHistoryRef.current = askHistoryByKey;
+  }, [askHistoryByKey]);
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
@@ -1007,11 +1017,22 @@ export function useMatchCentre() {
         question: trimmed,
         response,
       });
-      setAskHistoryByKey((prev) => {
-        const next = appendAskHistoryItem(prev, item);
-        saveAskHistoryToSession(next);
-        return next;
-      });
+      // Synchronously merge against both ref and sessionStorage and write immediately
+      // so fast navigation right after response arrival can never drop the entry.
+      const base =
+        Object.keys(askHistoryRef.current).length > 0
+          ? askHistoryRef.current
+          : loadAskHistoryFromSession();
+      const next = appendAskHistoryItem(base, item);
+      const saved = saveAskHistoryToSession(next);
+      askHistoryRef.current = next;
+      setAskHistoryByKey(next);
+      setAskLastSavedAt(new Date().toISOString());
+      setAskLastWriteStatus(
+        saved
+          ? `saved:${buildAskHistoryKey(targetMode, targetMatchId)}`
+          : 'storage-write-failed'
+      );
       return response;
     },
     [selectedMatch, activeBalls, dataMode]
@@ -1022,11 +1043,20 @@ export function useMatchCentre() {
       const targetMatchId = matchId ?? selectedMatch?.id;
       const targetMode = mode ?? dataMode;
       if (!targetMatchId) return;
-      setAskHistoryByKey((prev) => {
-        const next = clearAskHistoryForMatch(prev, targetMode, targetMatchId);
-        saveAskHistoryToSession(next);
-        return next;
-      });
+      const base =
+        Object.keys(askHistoryRef.current).length > 0
+          ? askHistoryRef.current
+          : loadAskHistoryFromSession();
+      const next = clearAskHistoryForMatch(base, targetMode, targetMatchId);
+      const saved = saveAskHistoryToSession(next);
+      askHistoryRef.current = next;
+      setAskHistoryByKey(next);
+      setAskLastSavedAt(new Date().toISOString());
+      setAskLastWriteStatus(
+        saved
+          ? `cleared:${buildAskHistoryKey(targetMode, targetMatchId)}`
+          : 'clear-storage-failed'
+      );
     },
     [selectedMatch, dataMode]
   );
@@ -1203,6 +1233,40 @@ export function useMatchCentre() {
     [askHistoryByKey, dataMode, selectedMatch]
   );
 
+  const askDebugInfo: AskDebugInfo = useMemo(() => {
+    const activeMatchId = selectedMatch?.id ?? null;
+    const historyKey = activeMatchId ? buildAskHistoryKey(dataMode, activeMatchId) : `${dataMode}:none`;
+    const sessionSnapshot = loadAskHistoryFromSession();
+    const totalItemCount = Object.values(askHistoryByKey).reduce(
+      (sum, list) => sum + (Array.isArray(list) ? list.length : 0),
+      0
+    );
+    const sessionStorageActiveCount = activeMatchId
+      ? getAskHistoryForMatch(sessionSnapshot, dataMode, activeMatchId).length
+      : 0;
+    return {
+      activeMatchId,
+      activeDataMode: dataMode,
+      historyKey,
+      activeItemCount: activeAskHistory.length,
+      totalItemCount,
+      storedKeys: summarizeAskHistoryKeys(
+        Object.keys(sessionSnapshot).length > 0 ? sessionSnapshot : askHistoryByKey
+      ),
+      sessionStorageAvailable: isSessionStorageAvailable(),
+      sessionStorageActiveCount,
+      lastSavedAt: askLastSavedAt,
+      lastWriteStatus: askLastWriteStatus,
+    };
+  }, [
+    selectedMatch,
+    dataMode,
+    askHistoryByKey,
+    activeAskHistory,
+    askLastSavedAt,
+    askLastWriteStatus,
+  ]);
+
   return {
     dataMode,
     liveError,
@@ -1241,6 +1305,7 @@ export function useMatchCentre() {
     loadOlderChat,
     retryLoadChat,
     askHistory: activeAskHistory,
+    askDebugInfo,
     askMatchQuestion,
     clearAskHistory,
     simulateDelivery,

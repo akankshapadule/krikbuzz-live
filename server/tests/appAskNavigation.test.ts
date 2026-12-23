@@ -285,6 +285,16 @@ describe('App Ask the Match full-app navigation & session persistence regression
     expect(container.textContent).toContain('Wankhede Stadium, Mumbai.');
     expect(container.textContent).toContain('Gemini AI · grounded in live match data');
     expect(askCalls).toHaveLength(1);
+
+    const debugPanel = container.querySelector('[data-testid="ask-debug-panel"]');
+    expect(debugPanel).not.toBeNull();
+    expect(debugPanel?.textContent).toContain('demo');
+    expect(debugPanel?.textContent).toContain('live');
+    expect(debugPanel?.textContent).toContain('live:demo');
+    expect(debugPanel?.textContent).toContain('1 / 1 (storage: 1)');
+    expect(debugPanel?.textContent).toContain('Yes (1)');
+    expect(debugPanel?.textContent).toContain('saved:live:demo');
+    expect(debugPanel?.textContent).toContain('sessionStorage: available');
   });
 
   it('restores Ask the Match Q&A history after a full App remount/reload in the same session and updates storage on Clear', async () => {
@@ -329,6 +339,10 @@ describe('App Ask the Match full-app navigation & session persistence regression
     expect(container.textContent).toContain('Wankhede Stadium, Mumbai.');
     expect(container.textContent).toContain('Gemini AI · grounded in live match data');
     expect(askCalls).toHaveLength(1);
+    const restoredDebug = container.querySelector('[data-testid="ask-debug-panel"]');
+    expect(restoredDebug?.textContent).toContain('live:demo');
+    expect(restoredDebug?.textContent).toContain('1 / 1 (storage: 1)');
+    expect(restoredDebug?.textContent).toContain('Yes (1)');
 
     // Ensure stored entry contains only safe match Q&A (no tokens/secrets/emails)
     const rawStored = dom.window.sessionStorage.getItem('krikbuzz.ask.history.v1') ?? '';
@@ -344,6 +358,9 @@ describe('App Ask the Match full-app navigation & session persistence regression
     await flushAsync();
     expect(container.textContent).not.toContain('Wankhede Stadium, Mumbai.');
     expect(dom.window.sessionStorage.getItem('krikbuzz.ask.history.v1')).toBeNull();
+    const clearedDebug = container.querySelector('[data-testid="ask-debug-panel"]');
+    expect(clearedDebug?.textContent).toContain('0 / 0 (storage: 0)');
+    expect(clearedDebug?.textContent).toContain('cleared:live:demo');
 
     snapshotSessionStorage();
     await act(async () => {

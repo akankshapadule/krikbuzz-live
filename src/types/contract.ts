@@ -183,6 +183,19 @@ export interface AskMatchQAItem {
   askedAt: string;
 }
 
+export interface AskDebugInfo {
+  activeMatchId: string | null;
+  activeDataMode: 'live' | 'preview';
+  historyKey: string;
+  activeItemCount: number;
+  totalItemCount: number;
+  storedKeys: string[];
+  sessionStorageAvailable: boolean;
+  sessionStorageActiveCount: number;
+  lastSavedAt: string | null;
+  lastWriteStatus: string;
+}
+
 export interface ScoreboardSnapshot {
   matchId: string;
   status: MatchStatus;

@@ -10,7 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { isAbortError, isTimeoutError } from '../services/apiClient';
-import type { AskMatchQAItem, AskMatchResponse, TeamInfo } from '../types/contract';
+import type { AskDebugInfo, AskMatchQAItem, AskMatchResponse, TeamInfo } from '../types/contract';
 
 export const MAX_ASK_QUESTION_LENGTH = 300;
 
@@ -21,6 +21,7 @@ interface AskMatchPanelProps {
   dataMode?: 'live' | 'preview';
   backendAvailable: boolean;
   history: AskMatchQAItem[];
+  debugInfo?: AskDebugInfo;
   onAskQuestion: (
     question: string,
     options?: { signal?: AbortSignal }
@@ -42,6 +43,7 @@ export function AskMatchPanel({
   dataMode = 'live',
   backendAvailable,
   history,
+  debugInfo,
   onAskQuestion,
   onClearHistory,
 }: AskMatchPanelProps) {
@@ -49,6 +51,9 @@ export function AskMatchPanel({
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
+  const [restoredOnEnterCount, setRestoredOnEnterCount] = useState<number>(() => history.length);
+  const latestHistoryLenRef = useRef<number>(history.length);
+  latestHistoryLenRef.current = history.length;
 
   const abortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
@@ -81,6 +86,7 @@ export function AskMatchPanel({
     setLastFailedQuestion(null);
     setPendingQuestion(null);
     setQuestion('');
+    setRestoredOnEnterCount(latestHistoryLenRef.current);
   }, [matchId, dataMode]);
 
   async function submitQuestion(rawQuestion: string) {
@@ -181,6 +187,71 @@ export function AskMatchPanel({
           </button>
         )}
       </div>
+
+      {/* Temporary production debug panel for Ask Match history persistence */}
+      <aside
+        aria-label="Ask the Match history debug panel"
+        data-testid="ask-debug-panel"
+        className="rounded-xl bg-[#0B0F17] border border-amber-400/30 px-4 py-3 text-[11px] font-mono text-slate-300"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <span className="text-amber-300 font-semibold uppercase tracking-wider">
+            Ask Match Debug (Temporary)
+          </span>
+          <span className="text-slate-500">
+            sessionStorage:{' '}
+            <span
+              className={
+                debugInfo?.sessionStorageAvailable ? 'text-[#22C55E]' : 'text-red-400'
+              }
+            >
+              {debugInfo ? (debugInfo.sessionStorageAvailable ? 'available' : 'unavailable') : 'n/a'}
+            </span>
+          </span>
+        </div>
+        <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-x-4 gap-y-1.5 tabular-nums">
+          <div>
+            <dt className="text-slate-500">Active match ID</dt>
+            <dd className="text-white break-all">{debugInfo?.activeMatchId ?? matchId ?? 'none'}</dd>
+          </div>
+          <div>
+            <dt className="text-slate-500">Active data mode</dt>
+            <dd className="text-white">{debugInfo?.activeDataMode ?? dataMode}</dd>
+          </div>
+          <div>
+            <dt className="text-slate-500">History key</dt>
+            <dd className="text-sky-300 break-all">
+              {debugInfo?.historyKey ?? `${dataMode}:${matchId ?? 'none'}`}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-slate-500">Saved items (active / total)</dt>
+            <dd className="text-white">
+              {history.length} / {debugInfo?.totalItemCount ?? history.length}
+              {debugInfo ? ` (storage: ${debugInfo.sessionStorageActiveCount})` : ''}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-slate-500">Restored on enter</dt>
+            <dd className={restoredOnEnterCount > 0 ? 'text-[#22C55E]' : 'text-amber-300'}>
+              {restoredOnEnterCount > 0 ? `Yes (${restoredOnEnterCount})` : 'No (0)'}
+            </dd>
+          </div>
+        </dl>
+        {debugInfo && (
+          <div className="mt-2 pt-1.5 border-t border-slate-400/10 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-400">
+            <span>
+              Stored keys:{' '}
+              <span className="text-slate-200">
+                {debugInfo.storedKeys.length > 0 ? debugInfo.storedKeys.join(', ') : 'none'}
+              </span>
+            </span>
+            <span>
+              Last write: <span className="text-slate-200">{debugInfo.lastWriteStatus}</span>
+            </span>
+          </div>
+        )}
+      </aside>
 
       <section
         aria-label="Ask the match assistant"
