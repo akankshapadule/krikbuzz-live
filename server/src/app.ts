@@ -55,8 +55,9 @@ export function createApp(): Express {
   });
 
   // Readiness endpoint verifying PostgreSQL connectivity
+  // Detailed sanitized error diagnostics are written to server logs, never exposed publicly.
   app.get('/api/health/ready', async (_req, res) => {
-    const db = await checkDatabaseHealth();
+    const db = await checkDatabaseHealth('readiness');
     if (!db.connected) {
       res.status(503).json({
         status: 'unavailable',

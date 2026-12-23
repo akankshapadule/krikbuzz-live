@@ -1,5 +1,10 @@
 import { createApp } from './app.ts';
-import { closeDatabase, isDatabaseConfigured } from './config/database.ts';
+import {
+  checkDatabaseHealth,
+  closeDatabase,
+  getSafeDatabaseTargetInfo,
+  isDatabaseConfigured,
+} from './config/database.ts';
 import { env } from './config/env.ts';
 
 const app = createApp();
@@ -9,11 +14,24 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 const server = app.listen(env.port, HOST, () => {
   console.log(`[server] Krikbuzz Live API listening on http://${HOST}:${env.port} (${env.nodeEnv})`);
+  const dbInfo = getSafeDatabaseTargetInfo();
+  console.log('[db] Target config:', JSON.stringify(dbInfo));
   if (!isDatabaseConfigured()) {
     console.warn(
       '[server] DATABASE_URL is not set. /api/health will succeed, while database endpoints require PostgreSQL.'
     );
+    return;
   }
+  void checkDatabaseHealth('startup').then((result) => {
+    if (result.connected) {
+      console.log('[db] PostgreSQL connected successfully (startup).');
+    } else {
+      console.error(
+        '[db] PostgreSQL unavailable at startup:',
+        JSON.stringify({ stage: result.stage, ...(result.code ? { code: result.code } : {}) })
+      );
+    }
+  });
 });
 
 server.on('error', (err) => {

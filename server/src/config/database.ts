@@ -4,6 +4,30 @@ import { env } from './env.ts';
 
 let pool: Pool | null = null;
 
+export type DatabaseCheckStage = 'config' | 'pool_init' | 'connect_query' | 'ready';
+
+export interface SafeDatabaseTargetInfo {
+  configured: boolean;
+  validUrl: boolean;
+  hasSurroundingQuotes: boolean;
+  protocol?: string;
+  host?: string;
+  port?: string;
+  isSupabaseHost?: boolean;
+  isPoolerHost?: boolean;
+  hasPoolerUsernameFormat?: boolean;
+  tlsEnabled?: boolean;
+  hasCustomCa?: boolean;
+  sslModeParam?: string;
+}
+
+export interface DatabaseHealthResult {
+  connected: boolean;
+  stage: DatabaseCheckStage;
+  code?: string;
+  error?: string;
+}
+
 function isLocalHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
   return (
@@ -19,19 +43,196 @@ function isSupabaseHostname(hostname: string): boolean {
   return normalized.endsWith('.supabase.co') || normalized.endsWith('.pooler.supabase.com');
 }
 
+function isSupabasePoolerHostname(hostname: string): boolean {
+  return hostname.toLowerCase().endsWith('.pooler.supabase.com');
+}
+
+function hasSurroundingQuotes(value: string): boolean {
+  return (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  );
+}
+
 function normalizePem(pem: string): string {
   return pem.includes('\\n') ? pem.replace(/\\n/g, '\n') : pem;
 }
 
-export function buildPoolConfig(databaseUrl: string, sslCaPem = ''): PoolConfig {
+export function sanitizeDatabaseErrorMessage(message: string): string {
+  let clean = message;
+  if (env.databaseUrl && env.databaseUrl.length > 0) {
+    clean = clean.split(env.databaseUrl).join('[redacted-database-url]');
+  }
+  clean = clean.replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, 'postgresql://[redacted]@');
+  clean = clean.replace(/(password|secret|token)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]');
+  return clean.slice(0, 400);
+}
+
+function getDiagnosticHint(code: string | undefined, message: string): string | undefined {
+  const upperCode = (code ?? '').toUpperCase();
+  const lowerMsg = message.toLowerCase();
+
+  if (
+    upperCode === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    upperCode === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    upperCode === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+    upperCode === 'CERT_HAS_EXPIRED' ||
+    lowerMsg.includes('self-signed certificate') ||
+    lowerMsg.includes('unable to verify')
+  ) {
+    return 'TLS certificate verification failed. Set DATABASE_SSL_CA to the Supabase root CA certificate (PEM). Do not disable TLS verification.';
+  }
+  if (upperCode === 'ENETUNREACH' || upperCode === 'EHOSTUNREACH') {
+    return 'Network unreachable (common when an IPv4-only host connects to an IPv6-only direct Supabase endpoint). Use the Supabase Session Pooler URI (port 5432, *.pooler.supabase.com).';
+  }
+  if (upperCode === 'ENOTFOUND' || upperCode === 'EAI_AGAIN') {
+    return 'DNS lookup failed for the PostgreSQL host. Double-check the hostname in DATABASE_URL.';
+  }
+  if (upperCode === 'ECONNREFUSED') {
+    return 'Connection refused by host/port. Confirm the port (5432 for Session Pooler, 6543 for Transaction Pooler) and that the Supabase project is active.';
+  }
+  if (upperCode === 'ETIMEDOUT' || lowerMsg.includes('connection terminated due to connection timeout') || lowerMsg.includes('timeout')) {
+    return 'Connection timed out. Confirm the Supabase project is awake and use the Session Pooler URI.';
+  }
+  if (upperCode === '28P01' || lowerMsg.includes('password authentication failed')) {
+    return 'Authentication failed. Confirm the password is URL-encoded and the pooler username is postgres.<project-ref>.';
+  }
+  if (upperCode === 'XX000' && lowerMsg.includes('tenant or user not found')) {
+    return 'Supabase pooler rejected tenant/user. Copy the exact region host and postgres.<project-ref> username from Supabase Connect.';
+  }
+  if (upperCode === '3D000') {
+    return 'Target database does not exist. Supabase default database path is typically /postgres.';
+  }
+  return undefined;
+}
+
+function extractErrorDetails(err: unknown): {
+  code?: string;
+  errno?: string | number;
+  syscall?: string;
+  message: string;
+} {
+  if (err && typeof err === 'object') {
+    const rec = err as {
+      code?: unknown;
+      errno?: unknown;
+      syscall?: unknown;
+      message?: unknown;
+    };
+    return {
+      ...(typeof rec.code === 'string' && rec.code ? { code: rec.code } : {}),
+      ...(typeof rec.errno === 'string' || typeof rec.errno === 'number'
+        ? { errno: rec.errno }
+        : {}),
+      ...(typeof rec.syscall === 'string' && rec.syscall ? { syscall: rec.syscall } : {}),
+      message: sanitizeDatabaseErrorMessage(
+        typeof rec.message === 'string' && rec.message
+          ? rec.message
+          : 'Database connectivity check failed.'
+      ),
+    };
+  }
+  return { message: 'Database connectivity check failed.' };
+}
+
+export function getSafeDatabaseTargetInfo(
+  databaseUrl = env.databaseUrl,
+  sslCaPem = env.databaseSslCa
+): SafeDatabaseTargetInfo {
+  const trimmed = (databaseUrl ?? '').trim();
+  if (!trimmed) {
+    return { configured: false, validUrl: false, hasSurroundingQuotes: false };
+  }
+
+  const quoted = hasSurroundingQuotes(trimmed);
+  if (quoted) {
+    return {
+      configured: true,
+      validUrl: false,
+      hasSurroundingQuotes: true,
+      hasCustomCa: sslCaPem.trim().length > 0,
+    };
+  }
+
   let parsed: URL;
   try {
-    parsed = new URL(databaseUrl);
+    parsed = new URL(trimmed);
   } catch {
-    throw new Error('DATABASE_URL is not a valid PostgreSQL connection URL.');
+    return {
+      configured: true,
+      validUrl: false,
+      hasSurroundingQuotes: false,
+      hasCustomCa: sslCaPem.trim().length > 0,
+    };
   }
 
   const hostname = parsed.hostname;
+  const sslMode = parsed.searchParams.get('sslmode')?.toLowerCase() ?? 'unspecified';
+  const hasCustomCa = sslCaPem.trim().length > 0;
+  const isLocal = isLocalHostname(hostname);
+  const isSupabaseHost = isSupabaseHostname(hostname);
+  const isPoolerHost = isSupabasePoolerHostname(hostname);
+  const protocolValid = parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:';
+  const decodedUser = (() => {
+    try {
+      return decodeURIComponent(parsed.username);
+    } catch {
+      return parsed.username;
+    }
+  })();
+
+  const tlsEnabled =
+    hasCustomCa ||
+    isSupabaseHost ||
+    sslMode === 'require' ||
+    sslMode === 'verify-ca' ||
+    sslMode === 'verify-full' ||
+    (!isLocal && sslMode !== 'disable');
+
+  return {
+    configured: true,
+    validUrl: protocolValid && Boolean(hostname),
+    hasSurroundingQuotes: false,
+    protocol: parsed.protocol,
+    host: hostname,
+    port: parsed.port || '5432',
+    isSupabaseHost,
+    isPoolerHost,
+    hasPoolerUsernameFormat: decodedUser.includes('.'),
+    tlsEnabled,
+    hasCustomCa,
+    sslModeParam: sslMode,
+  };
+}
+
+export function buildPoolConfig(databaseUrl: string, sslCaPem = ''): PoolConfig {
+  const trimmed = databaseUrl.trim();
+  if (hasSurroundingQuotes(trimmed)) {
+    throw new Error(
+      'DATABASE_URL appears to be wrapped in quotes. Remove surrounding quotes in environment settings.'
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      'DATABASE_URL is not a valid PostgreSQL connection URL. If your password contains special characters (@, #, %, :, /), URL-encode it.'
+    );
+  }
+
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error(
+      `DATABASE_URL protocol must be postgres: or postgresql: (received ${parsed.protocol}).`
+    );
+  }
+
+  const hostname = parsed.hostname;
+  if (!hostname) {
+    throw new Error('DATABASE_URL is missing a database hostname.');
+  }
+
   const sslMode = parsed.searchParams.get('sslmode')?.toLowerCase() ?? '';
   const hasExplicitCa = sslCaPem.trim().length > 0;
   const isLocal = isLocalHostname(hostname);
@@ -51,7 +252,7 @@ export function buildPoolConfig(databaseUrl: string, sslCaPem = ''): PoolConfig 
 
   // Strip sslmode only when we supply an explicit verified TLS config so pg-connection-string
   // cannot override or weaken our strict certificate verification settings.
-  let connectionString = databaseUrl;
+  let connectionString = trimmed;
   let ssl: ConnectionOptions | undefined;
 
   if (shouldUseTls) {
@@ -73,7 +274,7 @@ export function buildPoolConfig(databaseUrl: string, sslCaPem = ''): PoolConfig 
     ...(ssl ? { ssl } : {}),
     max: 20,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
+    connectionTimeoutMillis: 10_000,
   };
 }
 
@@ -92,8 +293,8 @@ export function getPool(): Pool {
     pool = new Pool(buildPoolConfig(env.databaseUrl, env.databaseSslCa));
 
     pool.on('error', (err) => {
-      // Never log connection string or credentials
-      console.error('[db] Unexpected idle client error:', err.message);
+      const details = extractErrorDetails(err);
+      console.error('[db] Unexpected idle client error:', JSON.stringify(details));
     });
   }
 
@@ -122,17 +323,72 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>)
   }
 }
 
-export async function checkDatabaseHealth(): Promise<{ connected: boolean; error?: string }> {
+export async function checkDatabaseHealth(
+  context: 'startup' | 'readiness' = 'readiness'
+): Promise<DatabaseHealthResult> {
   if (!isDatabaseConfigured()) {
-    return { connected: false, error: 'DATABASE_URL is not configured.' };
+    const message = 'DATABASE_URL is not configured.';
+    console.error(
+      '[db] Connectivity check failed:',
+      JSON.stringify({ context, stage: 'config', message })
+    );
+    return { connected: false, stage: 'config', error: message };
   }
+
+  let activePool: Pool;
   try {
-    await getPool().query('SELECT 1');
-    return { connected: true };
+    // Validate configuration separately so errors clearly distinguish config vs connect/query
+    buildPoolConfig(env.databaseUrl, env.databaseSslCa);
   } catch (err) {
+    const details = extractErrorDetails(err);
+    console.error(
+      '[db] Connectivity check failed:',
+      JSON.stringify({ context, stage: 'config', ...details })
+    );
     return {
       connected: false,
-      error: err instanceof Error ? err.message : 'Database connectivity check failed.',
+      stage: 'config',
+      ...(details.code ? { code: details.code } : {}),
+      error: details.message,
+    };
+  }
+
+  try {
+    activePool = getPool();
+  } catch (err) {
+    const details = extractErrorDetails(err);
+    console.error(
+      '[db] Connectivity check failed:',
+      JSON.stringify({ context, stage: 'pool_init', ...details })
+    );
+    return {
+      connected: false,
+      stage: 'pool_init',
+      ...(details.code ? { code: details.code } : {}),
+      error: details.message,
+    };
+  }
+
+  try {
+    await activePool.query('SELECT 1');
+    return { connected: true, stage: 'ready' };
+  } catch (err) {
+    const details = extractErrorDetails(err);
+    const hint = getDiagnosticHint(details.code, details.message);
+    console.error(
+      '[db] Connectivity check failed:',
+      JSON.stringify({
+        context,
+        stage: 'connect_query',
+        ...details,
+        ...(hint ? { hint } : {}),
+      })
+    );
+    return {
+      connected: false,
+      stage: 'connect_query',
+      ...(details.code ? { code: details.code } : {}),
+      error: details.message,
     };
   }
 }
