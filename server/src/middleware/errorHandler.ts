@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { AppError } from '../utils/errors.ts';
+import { AppError, TooManyRequestsError } from '../utils/errors.ts';
 
 export function errorHandler(
   err: unknown,
@@ -8,6 +8,9 @@ export function errorHandler(
   _next: NextFunction
 ): void {
   if (err instanceof AppError) {
+    if (err instanceof TooManyRequestsError && err.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil(err.retryAfterSeconds))));
+    }
     res.status(err.statusCode).json({
       error: err.message,
       code: err.code,

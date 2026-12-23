@@ -22,6 +22,7 @@ const API_CONTRACT_ROUTES = [
   'GET /api/matches/:id/balls?since=<seq>',
   'POST /api/matches/:id/predictions',
   'GET /api/matches/:id/leaderboard',
+  'GET /api/matches/:id/chat',
   'POST /api/matches/:id/chat',
   'POST /api/matches/:id/ask',
   'POST /api/matches/:id/simulate',

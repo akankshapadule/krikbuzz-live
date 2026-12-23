@@ -200,7 +200,19 @@ export class MatchStreamClient {
     }
 
     if (message.type === 'chat' && this.options.onChat) {
-      this.options.onChat(message.message);
+      const m = message.message;
+      if (
+        m &&
+        typeof m.id === 'string' &&
+        typeof m.matchId === 'string' &&
+        typeof m.userId === 'string' &&
+        typeof m.userName === 'string' &&
+        typeof m.text === 'string' &&
+        typeof m.createdAt === 'string' &&
+        m.matchId === this.options.matchId
+      ) {
+        this.options.onChat(m);
+      }
       return;
     }
 

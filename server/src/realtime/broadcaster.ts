@@ -1,5 +1,6 @@
 import type {
   BallEvent,
+  ChatMessage,
   LeaderboardEntry,
   MatchSummary,
   PredictionBucket,
@@ -22,6 +23,7 @@ export interface CommittedDeliveryPublisher {
   publishPredictionLocked?(matchId: string, innings: 1 | 2, over: number): void;
   publishPredictionScored?(event: PredictionScoredEvent): void;
   publishLeaderboardUpdated?(matchId: string, leaderboard: LeaderboardEntry[]): void;
+  publishChatMessage?(message: ChatMessage): void;
 }
 
 let activePublisher: CommittedDeliveryPublisher = {
@@ -66,4 +68,8 @@ export function publishPredictionScored(event: PredictionScoredEvent): void {
 
 export function publishLeaderboardUpdated(matchId: string, leaderboard: LeaderboardEntry[]): void {
   activePublisher.publishLeaderboardUpdated?.(matchId, leaderboard);
+}
+
+export function publishCommittedChatMessage(message: ChatMessage): void {
+  activePublisher.publishChatMessage?.(message);
 }

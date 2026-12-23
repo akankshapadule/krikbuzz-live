@@ -348,6 +348,13 @@ export function attachMatchWebSocketHub(
     publishLeaderboardUpdated(matchId, leaderboard) {
       broadcastToRoom(matchId, { type: 'leaderboard_updated', matchId, leaderboard });
     },
+    publishChatMessage(message) {
+      broadcastToRoom(message.matchId, {
+        type: 'chat',
+        matchId: message.matchId,
+        message,
+      });
+    },
     getSubscriberCount(matchId?: string): number {
       if (matchId) return rooms.get(matchId)?.size ?? 0;
       let total = 0;

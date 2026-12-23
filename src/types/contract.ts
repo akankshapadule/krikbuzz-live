@@ -129,6 +129,36 @@ export interface ChatMessage {
   moderationStatus?: 'approved' | 'rejected' | 'pending';
 }
 
+export interface ChatPagination {
+  limit: number;
+  hasMore: boolean;
+  nextBefore: string | null;
+  nextBeforeId: string | null;
+}
+
+export interface ChatModerationInfo {
+  mode: 'gemini' | 'fallback_rules';
+  aiEnabled: boolean;
+}
+
+export interface ChatRateLimitInfo {
+  limit: number;
+  remaining: number;
+  windowSeconds: number;
+}
+
+export interface ChatHistoryResponse {
+  messages: ChatMessage[];
+  pagination: ChatPagination;
+  moderation: ChatModerationInfo;
+}
+
+export interface SendChatResponse {
+  message: ChatMessage;
+  rateLimit?: ChatRateLimitInfo;
+  moderation?: ChatModerationInfo;
+}
+
 export interface AskMatchCitation {
   label: string;
   value: string;
@@ -206,7 +236,7 @@ export type WebSocketInboundMessage =
   | { type: 'match_reset'; matchId: string; match: MatchSummary; scoreboard: ScoreboardSnapshot }
   | { type: 'replay_start'; matchId: string; fromSeq: number; count: number }
   | { type: 'replay_end'; matchId: string; lastSeq: number }
-  | { type: 'chat'; message: ChatMessage }
+  | { type: 'chat'; matchId?: string; message: ChatMessage }
   | { type: 'prediction_submitted'; matchId: string; innings: 1 | 2; over: number }
   | { type: 'prediction_locked'; matchId: string; innings: 1 | 2; over: number }
   | {

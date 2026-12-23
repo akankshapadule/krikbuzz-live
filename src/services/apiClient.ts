@@ -1,7 +1,7 @@
 import type {
   AskMatchResponse,
   AuthResponse,
-  ChatMessage,
+  ChatHistoryResponse,
   HealthResponse,
   LeaderboardEntry,
   MatchDetailResponse,
@@ -10,6 +10,7 @@ import type {
   PredictionRecord,
   PredictionWindow,
   ReplayBallsResponse,
+  SendChatResponse,
   SimulateBallRequest,
   SimulateBallResponse,
 } from '../types/contract';
@@ -56,7 +57,11 @@ async function requestJson<T>(
         (payload && typeof payload === 'object' && 'error' in payload && String(payload.error)) ||
         (payload && typeof payload === 'object' && 'message' in payload && String(payload.message)) ||
         `Request failed with status ${response.status}`;
-      throw new ApiError(msg, response.status);
+      const code =
+        payload && typeof payload === 'object' && 'code' in payload && typeof payload.code === 'string'
+          ? payload.code
+          : undefined;
+      throw new ApiError(msg, response.status, code);
     }
 
     if (!isJson) {
@@ -142,17 +147,32 @@ export const apiClient = {
     );
   },
 
+  getChat(
+    matchId: string,
+    options: { limit?: number; before?: string; beforeId?: string } = {}
+  ): Promise<ChatHistoryResponse> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    if (options.before) params.set('before', options.before);
+    if (options.beforeId) params.set('beforeId', options.beforeId);
+    const qs = params.toString();
+    return requestJson<ChatHistoryResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/chat${qs ? `?${qs}` : ''}`
+    );
+  },
+
   sendChat(
     matchId: string,
     body: { text: string },
     token: string
-  ): Promise<{ message: ChatMessage }> {
-    return requestJson<{ message: ChatMessage }>(
+  ): Promise<SendChatResponse> {
+    return requestJson<SendChatResponse>(
       `/api/matches/${encodeURIComponent(matchId)}/chat`,
       {
         method: 'POST',
         body: JSON.stringify(body),
         token,
+        timeoutMs: 15000,
       }
     );
   },

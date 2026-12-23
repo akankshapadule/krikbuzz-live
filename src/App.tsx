@@ -163,8 +163,15 @@ export default function App() {
     submitPrediction,
     leaderboard,
     chatMessages,
+    chatLoading,
+    chatLoadingOlder,
+    chatHasMore,
+    chatError,
+    chatModeration,
     remainingChatQuota,
     sendChatMessage,
+    loadOlderChat,
+    retryLoadChat,
     askMatchQuestion,
     simulateDelivery,
   } = useMatchCentre();
@@ -362,9 +369,17 @@ export default function App() {
                           messages={chatMessages}
                           user={user}
                           remainingQuota={remainingChatQuota}
-                          backendAvailable={backendAvailable}
+                          dataMode={dataMode}
+                          streamStatus={streamStatus}
+                          loading={chatLoading}
+                          loadingOlder={chatLoadingOlder}
+                          hasMore={chatHasMore}
+                          error={chatError}
+                          moderationInfo={chatModeration}
                           onOpenAuth={() => navigate('login')}
                           onSendMessage={sendChatMessage}
+                          onLoadOlder={loadOlderChat}
+                          onRetry={retryLoadChat}
                           compact
                         />
                         <AdminControls
@@ -420,13 +435,39 @@ export default function App() {
 
               {route === 'community' && selectedMatch && (
                 <div className="space-y-5">
-                  <div>
-                    <h1 className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight">
-                      Fan community
-                    </h1>
-                    <p className="text-sm text-slate-400 mt-0.5">
-                      Match chat room for {selectedMatch.title} · Demo mode until Phase 4
-                    </p>
+                  <div className="flex flex-wrap items-end justify-between gap-4">
+                    <div>
+                      <h1 className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight">
+                        Fan community
+                      </h1>
+                      <p className="text-sm text-slate-400 mt-0.5">
+                        {dataMode === 'live'
+                          ? `Real-time match chat room for ${selectedMatch.title}`
+                          : `Local preview chat room for ${selectedMatch.title} · not persisted`}
+                      </p>
+                    </div>
+                    {matches.length > 1 && (
+                      <div className="flex items-center gap-2">
+                        <label
+                          htmlFor="community-match-selector"
+                          className="text-xs font-medium text-slate-400 shrink-0"
+                        >
+                          Match room
+                        </label>
+                        <select
+                          id="community-match-selector"
+                          value={selectedMatch.id}
+                          onChange={(e) => setSelectedMatchId(e.target.value)}
+                          className="min-h-[40px] px-3 rounded-lg bg-[#111827] border border-slate-400/20 text-xs sm:text-sm text-white focus:border-[#22C55E] focus:outline-none cursor-pointer"
+                        >
+                          {matches.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.title} ({m.status})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                   <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
                     <div className="xl:col-span-8">
@@ -434,9 +475,17 @@ export default function App() {
                         messages={chatMessages}
                         user={user}
                         remainingQuota={remainingChatQuota}
-                        backendAvailable={backendAvailable}
+                        dataMode={dataMode}
+                        streamStatus={streamStatus}
+                        loading={chatLoading}
+                        loadingOlder={chatLoadingOlder}
+                        hasMore={chatHasMore}
+                        error={chatError}
+                        moderationInfo={chatModeration}
                         onOpenAuth={() => navigate('login')}
                         onSendMessage={sendChatMessage}
+                        onLoadOlder={loadOlderChat}
+                        onRetry={retryLoadChat}
                       />
                     </div>
                     <aside className="xl:col-span-4 space-y-5">
@@ -462,8 +511,14 @@ export default function App() {
                             {selectedMatch.venue} · {selectedMatch.series}
                           </p>
                           <p className="text-xs text-slate-400 pt-1">
-                            Messages are rate-limited to 5 per 10s. Live WebSocket rooms and Gemini
-                            moderation connect in Phase 4.
+                            Messages are rate-limited to 5 per 10 seconds per account and checked
+                            by{' '}
+                            {dataMode === 'live'
+                              ? chatModeration?.aiEnabled
+                                ? 'Gemini AI moderation'
+                                : 'the server rule filter'
+                              : 'local preview mode'}{' '}
+                            before posting.
                           </p>
                         </div>
                       </div>

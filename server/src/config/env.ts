@@ -18,6 +18,8 @@ const EnvSchema = z.object({
   AUTO_SIMULATE_MATCH_ID: z.string().trim().min(1).max(64).default('demo'),
   AUTO_SIMULATE_INTERVAL_MS: z.coerce.number().int().min(250).max(60000).default(3000),
   AUTO_SIMULATE_LOOP_ON_COMPLETE: z.string().trim().optional(),
+  GEMINI_API_KEY: z.string().trim().optional().default(''),
+  GEMINI_MODERATION_MODEL: z.string().trim().min(1).default('gemini-helium'),
 });
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
@@ -43,6 +45,8 @@ export interface AppConfig {
   autoSimulateMatchId: string;
   autoSimulateIntervalMs: number;
   autoSimulateLoopOnComplete: boolean;
+  geminiApiKey: string;
+  geminiModerationModel: string;
   isProduction: boolean;
 }
 
@@ -103,6 +107,8 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     autoSimulateMatchId: raw.AUTO_SIMULATE_MATCH_ID,
     autoSimulateIntervalMs: raw.AUTO_SIMULATE_INTERVAL_MS,
     autoSimulateLoopOnComplete,
+    geminiApiKey: raw.GEMINI_API_KEY,
+    geminiModerationModel: raw.GEMINI_MODERATION_MODEL,
     isProduction,
   };
 }

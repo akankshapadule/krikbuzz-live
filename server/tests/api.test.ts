@@ -64,6 +64,8 @@ vi.mock('../src/repositories/predictionRepository.ts', () => ({
 vi.mock('../src/repositories/chatRepository.ts', () => ({
   chatRepository: {
     create: vi.fn(),
+    createWithClient: vi.fn(),
+    listHistory: vi.fn(),
     listRecent: vi.fn(),
   },
 }));
@@ -74,6 +76,11 @@ import { chatRepository } from '../src/repositories/chatRepository.ts';
 import { matchRepository } from '../src/repositories/matchRepository.ts';
 import { predictionRepository } from '../src/repositories/predictionRepository.ts';
 import { userRepository } from '../src/repositories/userRepository.ts';
+import {
+  InMemoryRollingWindowStore,
+  setChatRateLimitStoreOverride,
+} from '../src/services/chatRateLimiter.ts';
+import { setModerationClientOverride } from '../src/services/moderationService.ts';
 
 const DEMO_MATCH = {
   id: 'demo',
@@ -355,28 +362,41 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
   });
 
   it('POST /api/matches/:id/chat enforces auth and persists valid message', async () => {
-    const unauth = await request(app).post('/api/matches/demo/chat').send({ text: 'Hello' });
-    expect(unauth.status).toBe(401);
-
-    const fanToken = makeToken('fan');
-    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
-    vi.mocked(chatRepository.create).mockResolvedValue({
-      id: 'chat-1',
-      matchId: 'demo',
-      userId: 'fan-uuid',
-      userName: 'Fan',
-      userRole: 'fan',
-      text: 'India needs a strong finish!',
-      moderationStatus: 'approved',
-      createdAt: '2026-01-01T00:00:00.000Z',
+    setChatRateLimitStoreOverride(new InMemoryRollingWindowStore());
+    setModerationClientOverride({
+      interactions: {
+        create: vi.fn(async () => ({
+          output_text: JSON.stringify({ allowed: true, category: 'safe' }),
+        })),
+      },
     });
+    try {
+      const unauth = await request(app).post('/api/matches/demo/chat').send({ text: 'Hello' });
+      expect(unauth.status).toBe(401);
 
-    const ok = await request(app)
-      .post('/api/matches/demo/chat')
-      .set('Authorization', `Bearer ${fanToken}`)
-      .send({ text: 'India needs a strong finish!' });
-    expect(ok.status).toBe(201);
-    expect(ok.body.message.text).toBe('India needs a strong finish!');
+      const fanToken = makeToken('fan');
+      vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+      vi.mocked(chatRepository.createWithClient).mockResolvedValue({
+        id: 'chat-1',
+        matchId: 'demo',
+        userId: 'fan-uuid',
+        userName: 'Fan',
+        userRole: 'fan',
+        text: 'India needs a strong finish!',
+        moderationStatus: 'approved',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      });
+
+      const ok = await request(app)
+        .post('/api/matches/demo/chat')
+        .set('Authorization', `Bearer ${fanToken}`)
+        .send({ text: 'India needs a strong finish!' });
+      expect(ok.status).toBe(201);
+      expect(ok.body.message.text).toBe('India needs a strong finish!');
+    } finally {
+      setChatRateLimitStoreOverride(null);
+      setModerationClientOverride(null);
+    }
   });
 
   it('POST /api/matches/:id/ask answers from persisted balls and refuses unknown queries', async () => {
@@ -651,7 +671,7 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
     const tooLong = await request(app)
       .post('/api/matches/demo/chat')
       .set('Authorization', `Bearer ${fanToken}`)
-      .send({ text: 'x'.repeat(281) });
+      .send({ text: 'x'.repeat(501) });
     expect(tooLong.status).toBe(400);
   });
 });

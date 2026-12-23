@@ -15,6 +15,8 @@ import type {
   AskMatchResponse,
   BallEvent,
   ChatMessage,
+  ChatModerationInfo,
+  ChatPagination,
   ExtraType,
   LeaderboardEntry,
   MatchSummary,
@@ -30,6 +32,23 @@ export type DataMode = 'live' | 'preview';
 
 const RATE_LIMIT_MAX = 5;
 const RATE_LIMIT_WINDOW_MS = 10_000;
+const CHAT_MAX_LENGTH = 500;
+const CHAT_PAGE_SIZE = 50;
+
+function mergeChatMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+  const byId = new Map<string, ChatMessage>();
+  for (const msg of existing) {
+    byId.set(msg.id, msg);
+  }
+  for (const msg of incoming) {
+    byId.set(msg.id, msg);
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const tDiff = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    if (tDiff !== 0) return tDiff;
+    return a.id.localeCompare(b.id);
+  });
+}
 
 export function useMatchCentre() {
   const [dataMode, setDataMode] = useState<DataMode>('preview');
@@ -52,14 +71,37 @@ export function useMatchCentre() {
   const [predictionsError, setPredictionsError] = useState<string | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(PREVIEW_LEADERBOARD);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>(PREVIEW_CHAT_MESSAGES);
+  const [chatLoading, setChatLoading] = useState<boolean>(false);
+  const [chatLoadingOlder, setChatLoadingOlder] = useState<boolean>(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatPaginationByMatch, setChatPaginationByMatch] = useState<
+    Record<string, ChatPagination>
+  >({});
+  const [chatModeration, setChatModeration] = useState<ChatModerationInfo | null>(null);
   const [chatTimestamps, setChatTimestamps] = useState<number[]>([]);
+  const [chatQuotaTick, setChatQuotaTick] = useState<number>(0);
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
+  const wasReconnectingRef = useRef<boolean>(false);
   const tokenRef = useRef<string | null>(token);
   useEffect(() => {
     tokenRef.current = token;
   }, [token]);
+
+  // Smoothly refresh remaining chat quota once the oldest hit exits the 10-second rolling window
+  useEffect(() => {
+    const now = Date.now();
+    const recent = chatTimestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+    if (recent.length === 0) return;
+    const oldest = Math.min(...recent);
+    const delay = Math.max(50, oldest + RATE_LIMIT_WINDOW_MS - now + 25);
+    const timer = window.setTimeout(() => {
+      setChatTimestamps((prev) => prev.filter((ts) => Date.now() - ts < RATE_LIMIT_WINDOW_MS));
+      setChatQuotaTick((n) => n + 1);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [chatTimestamps]);
 
   const selectedMatch = useMemo(
     () => matches.find((m) => m.id === selectedMatchId) ?? matches[0] ?? null,
@@ -145,6 +187,10 @@ export function useMatchCentre() {
     setPredictions(PREVIEW_PREDICTIONS);
     setLeaderboard(PREVIEW_LEADERBOARD);
     setChatMessages(PREVIEW_CHAT_MESSAGES);
+    setChatError(null);
+    setChatLoading(false);
+    setChatPaginationByMatch({});
+    setChatModeration(null);
     setStreamStatus('preview');
     setStreamDetail('Explicit Preview Mode · Not persisted to a server');
   }, []);
@@ -207,13 +253,21 @@ export function useMatchCentre() {
     async function fetchAndSubscribe() {
       try {
         setLiveError(null);
+        setChatLoading(true);
+        setChatError(null);
         setStreamStatus('replaying');
         setStreamDetail('Synchronizing persisted deliveries from PostgreSQL...');
 
-        const [detail, replay, lbRes] = await Promise.all([
+        const [detail, replay, lbRes, chatRes] = await Promise.all([
           apiClient.getMatch(matchId),
           apiClient.getBalls(matchId, 0),
           apiClient.getLeaderboard(matchId),
+          apiClient.getChat(matchId, { limit: CHAT_PAGE_SIZE }).catch((err) => {
+            if (!cancelled) {
+              setChatError(err instanceof Error ? err.message : 'Unable to load chat history.');
+            }
+            return null;
+          }),
         ]);
         if (cancelled) return;
 
@@ -231,6 +285,16 @@ export function useMatchCentre() {
         }));
         const lb = Array.isArray(lbRes) ? lbRes : lbRes.leaderboard;
         setLeaderboard(lb);
+
+        if (chatRes) {
+          setChatMessages((prev) => [
+            ...prev.filter((m) => m.matchId !== matchId),
+            ...mergeChatMessages([], chatRes.messages),
+          ]);
+          setChatPaginationByMatch((prev) => ({ ...prev, [matchId]: chatRes.pagination }));
+          setChatModeration(chatRes.moderation);
+        }
+        setChatLoading(false);
 
         const initialSeq = merged.length > 0 ? merged[merged.length - 1].seq : 0;
         lastSeqRef.current = initialSeq;
@@ -340,8 +404,37 @@ export function useMatchCentre() {
                 // Next reconnect will retry replay from lastSeqRef.current
               });
           },
+          onChat: (incomingMsg) => {
+            if (cancelled) return;
+            setChatMessages((prev) => {
+              const otherMatches = prev.filter((m) => m.matchId !== incomingMsg.matchId);
+              const roomMsgs = prev.filter((m) => m.matchId === incomingMsg.matchId);
+              return [...otherMatches, ...mergeChatMessages(roomMsgs, [incomingMsg])];
+            });
+          },
           onStatusChange: (status, detailMsg) => {
             if (cancelled) return;
+            if (status === 'reconnecting') {
+              wasReconnectingRef.current = true;
+            } else if (status === 'live' && wasReconnectingRef.current) {
+              wasReconnectingRef.current = false;
+              // Re-sync recent chat messages after a reconnect so no fan messages are missed
+              void apiClient
+                .getChat(matchId, { limit: CHAT_PAGE_SIZE })
+                .then((res) => {
+                  if (cancelled) return;
+                  setChatMessages((prev) => {
+                    const otherMatches = prev.filter((m) => m.matchId !== matchId);
+                    const roomMsgs = prev.filter((m) => m.matchId === matchId);
+                    return [...otherMatches, ...mergeChatMessages(roomMsgs, res.messages)];
+                  });
+                  setChatModeration(res.moderation);
+                  setChatError(null);
+                })
+                .catch(() => {
+                  // Keep current messages visible; user can retry or wait for next sync
+                });
+            }
             setStreamStatus(status);
             if (detailMsg) {
               setStreamDetail(detailMsg);
@@ -359,6 +452,7 @@ export function useMatchCentre() {
         socket.connect();
       } catch (err) {
         if (!cancelled) {
+          setChatLoading(false);
           setLiveError(err instanceof Error ? err.message : 'Failed to load match details.');
           setStreamStatus('error');
         }
@@ -611,13 +705,68 @@ export function useMatchCentre() {
   );
 
   const remainingChatQuota = useMemo(() => {
+    void chatQuotaTick;
     const now = Date.now();
     const recent = chatTimestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
     return Math.max(0, RATE_LIMIT_MAX - recent.length);
-  }, [chatTimestamps]);
+  }, [chatTimestamps, chatQuotaTick]);
+
+  const activeChatPagination = selectedMatch ? chatPaginationByMatch[selectedMatch.id] ?? null : null;
+
+  const retryLoadChat = useCallback(async () => {
+    if (dataMode !== 'live' || !selectedMatch) return;
+    setChatLoading(true);
+    setChatError(null);
+    try {
+      const res = await apiClient.getChat(selectedMatch.id, { limit: CHAT_PAGE_SIZE });
+      setChatMessages((prev) => [
+        ...prev.filter((m) => m.matchId !== selectedMatch.id),
+        ...mergeChatMessages([], res.messages),
+      ]);
+      setChatPaginationByMatch((prev) => ({ ...prev, [selectedMatch.id]: res.pagination }));
+      setChatModeration(res.moderation);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Unable to load chat messages.');
+    } finally {
+      setChatLoading(false);
+    }
+  }, [dataMode, selectedMatch]);
+
+  const loadOlderChat = useCallback(async () => {
+    if (
+      dataMode !== 'live' ||
+      !selectedMatch ||
+      chatLoadingOlder ||
+      !activeChatPagination?.hasMore ||
+      !activeChatPagination.nextBefore
+    ) {
+      return;
+    }
+    setChatLoadingOlder(true);
+    try {
+      const res = await apiClient.getChat(selectedMatch.id, {
+        limit: CHAT_PAGE_SIZE,
+        before: activeChatPagination.nextBefore,
+        beforeId: activeChatPagination.nextBeforeId ?? undefined,
+      });
+      setChatMessages((prev) => {
+        const otherMatches = prev.filter((m) => m.matchId !== selectedMatch.id);
+        const roomMsgs = prev.filter((m) => m.matchId === selectedMatch.id);
+        return [...otherMatches, ...mergeChatMessages(res.messages, roomMsgs)];
+      });
+      setChatPaginationByMatch((prev) => ({ ...prev, [selectedMatch.id]: res.pagination }));
+      setChatModeration(res.moderation);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Unable to load older chat messages.');
+    } finally {
+      setChatLoadingOlder(false);
+    }
+  }, [dataMode, selectedMatch, chatLoadingOlder, activeChatPagination]);
 
   const sendChatMessage = useCallback(
-    async (text: string): Promise<{ ok: boolean; status?: number; message?: string }> => {
+    async (
+      text: string
+    ): Promise<{ ok: boolean; status?: number; code?: string; message?: string }> => {
       if (!selectedMatch) return { ok: false, message: 'No active match.' };
       if (!user || !token) {
         return { ok: false, status: 401, message: 'Please sign in to join match chat.' };
@@ -626,16 +775,25 @@ export function useMatchCentre() {
       if (!trimmed) {
         return { ok: false, status: 400, message: 'Message cannot be empty.' };
       }
-      if (trimmed.length > 280) {
-        return { ok: false, status: 400, message: 'Keep messages under 280 characters.' };
+      if (trimmed.length > CHAT_MAX_LENGTH) {
+        return {
+          ok: false,
+          status: 400,
+          message: `Keep messages under ${CHAT_MAX_LENGTH} characters.`,
+        };
       }
 
       if (dataMode === 'live') {
         try {
           const res = await apiClient.sendChat(selectedMatch.id, { text: trimmed }, token);
-          setChatMessages((prev) =>
-            prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
-          );
+          setChatMessages((prev) => {
+            const otherMatches = prev.filter((m) => m.matchId !== selectedMatch.id);
+            const roomMsgs = prev.filter((m) => m.matchId === selectedMatch.id);
+            return [...otherMatches, ...mergeChatMessages(roomMsgs, [res.message])];
+          });
+          if (res.moderation) {
+            setChatModeration(res.moderation);
+          }
           setChatTimestamps((prev) => [
             ...prev.filter((t) => Date.now() - t < RATE_LIMIT_WINDOW_MS),
             Date.now(),
@@ -644,9 +802,11 @@ export function useMatchCentre() {
         } catch (err) {
           handleApiAuthError(err);
           const status = err instanceof ApiError ? err.status : 500;
+          const code = err instanceof ApiError ? err.code : undefined;
           return {
             ok: false,
             status,
+            code,
             message: err instanceof Error ? err.message : 'Unable to send message.',
           };
         }
@@ -658,12 +818,13 @@ export function useMatchCentre() {
         return {
           ok: false,
           status: 429,
-          message: 'Rate limit reached: maximum 5 messages every 10 seconds.',
+          code: 'RATE_LIMITED',
+          message: 'Please wait a few seconds before sending another message.',
         };
       }
 
       const previewMsg: ChatMessage = {
-        id: `chat-${now}`,
+        id: `chat-${now}-${Math.random().toString(36).slice(2, 7)}`,
         matchId: selectedMatch.id,
         userId: user.id,
         userName: user.name,
@@ -888,8 +1049,15 @@ export function useMatchCentre() {
     submitPrediction,
     leaderboard,
     chatMessages: matchChatMessages,
+    chatLoading,
+    chatLoadingOlder,
+    chatHasMore: activeChatPagination?.hasMore ?? false,
+    chatError,
+    chatModeration,
     remainingChatQuota,
     sendChatMessage,
+    loadOlderChat,
+    retryLoadChat,
     askMatchQuestion,
     simulateDelivery,
   };

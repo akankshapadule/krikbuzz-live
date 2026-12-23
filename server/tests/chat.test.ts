@@ -1,0 +1,502 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import jwt from 'jsonwebtoken';
+import type { PoolClient } from 'pg';
+import request from 'supertest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
+import type {
+  ChatMessage,
+  MatchSummary,
+  WebSocketInboundMessage,
+} from '../../src/types/contract.ts';
+import { MatchStreamClient } from '../../src/services/matchSocket.ts';
+import { createApp } from '../src/app.ts';
+import * as dbModule from '../src/config/database.ts';
+import { env } from '../src/config/env.ts';
+import { setDeliveryPublisher } from '../src/realtime/broadcaster.ts';
+import { attachMatchWebSocketHub, type MatchWsHub } from '../src/realtime/wsHub.ts';
+import { ballRepository } from '../src/repositories/ballRepository.ts';
+import { chatRepository } from '../src/repositories/chatRepository.ts';
+import { matchRepository } from '../src/repositories/matchRepository.ts';
+import {
+  consumeChatRateLimitWithClient,
+  InMemoryRollingWindowStore,
+  setChatRateLimitStoreOverride,
+} from '../src/services/chatRateLimiter.ts';
+import {
+  getModerationInfo,
+  moderateChatMessage,
+  moderateWithFallbackRules,
+  setModerationClientOverride,
+  type ModerationClientLike,
+} from '../src/services/moderationService.ts';
+
+function makeMatch(id = 'demo'): MatchSummary {
+  return {
+    id,
+    title: 'India vs Australia',
+    series: '2nd T20I',
+    format: 'T20I',
+    venue: 'Wankhede Stadium, Mumbai',
+    status: 'live',
+    totalOvers: 20,
+    inningsCount: 2,
+    toss: 'India won the toss',
+    startTime: '19:00 IST',
+    teams: [
+      { code: 'IND', name: 'India', shortName: 'India', color: '#38BDF8' },
+      { code: 'AUS', name: 'Australia', shortName: 'Australia', color: '#FACC15' },
+    ],
+    lastSeq: 0,
+    currentInnings: 1,
+    battingTeamCode: 'IND',
+    bowlingTeamCode: 'AUS',
+  };
+}
+
+function makeToken(userId = 'fan-1', role: 'fan' | 'admin' = 'fan', name = 'Aarav'): string {
+  return jwt.sign({ sub: userId, email: `${userId}@example.com`, name, role }, env.jwtSecret, {
+    algorithm: 'HS256',
+    expiresIn: '1h',
+  });
+}
+
+function makeChatMsg(overrides: Partial<ChatMessage> = {}): ChatMessage {
+  return {
+    id: '11111111-1111-4111-8111-111111111111',
+    matchId: 'demo',
+    userId: 'fan-1',
+    userName: 'Aarav',
+    userRole: 'fan',
+    text: 'What a shot!',
+    moderationStatus: 'approved',
+    createdAt: '2026-06-01T12:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
+  const app = createApp();
+  let rateLimitStore: InMemoryRollingWindowStore;
+  let publishedChats: ChatMessage[];
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    rateLimitStore = new InMemoryRollingWindowStore();
+    setChatRateLimitStoreOverride(rateLimitStore);
+    setModerationClientOverride({
+      interactions: {
+        create: vi.fn(async () => ({
+          output_text: JSON.stringify({ allowed: true, category: 'safe' }),
+        })),
+      },
+    });
+    publishedChats = [];
+    setDeliveryPublisher({
+      publishBall: () => undefined,
+      publishChatMessage: (msg) => {
+        publishedChats.push(msg);
+      },
+    });
+    vi.spyOn(dbModule, 'withTransaction').mockImplementation(async (fn) =>
+      fn({} as unknown as PoolClient)
+    );
+  });
+
+  afterEach(() => {
+    setChatRateLimitStoreOverride(null);
+    setModerationClientOverride(null);
+    setDeliveryPublisher({ publishBall: () => undefined });
+  });
+
+  it('validates message structure (empty, whitespace, >500 chars), exact 500 chars, auth, and invalid match', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    const token = makeToken('fan-1');
+
+    // Unauthenticated
+    const unauth = await request(app).post('/api/matches/demo/chat').send({ text: 'Hello' });
+    expect(unauth.status).toBe(401);
+
+    // Empty / whitespace
+    const empty = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: '' });
+    expect(empty.status).toBe(400);
+
+    const wsOnly = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: '   \n\t  ' });
+    expect(wsOnly.status).toBe(400);
+
+    // Over 500 chars
+    const tooLong = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'a'.repeat(501) });
+    expect(tooLong.status).toBe(400);
+
+    // Invalid match ID format
+    const badId = await request(app)
+      .post('/api/matches/bad$match!/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Hi' });
+    expect(badId.status).toBe(400);
+
+    // Unknown match
+    vi.spyOn(matchRepository, 'findById').mockResolvedValueOnce(null);
+    const missing = await request(app)
+      .post('/api/matches/missing-match/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Hi' });
+    expect(missing.status).toBe(404);
+    expect(publishedChats).toHaveLength(0);
+
+    // Exact 500 chars succeeds
+    const exact500 = 'x'.repeat(500);
+    const createSpy = vi
+      .spyOn(chatRepository, 'createWithClient')
+      .mockResolvedValueOnce(makeChatMsg({ text: exact500 }));
+    const ok500 = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: exact500 });
+    expect(ok500.status).toBe(201);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(ok500.body.message.text).toHaveLength(500);
+  });
+
+  it('derives userId strictly from verified JWT, ignores spoofed body userId, and broadcasts only after commit', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    const events: string[] = [];
+
+    vi.spyOn(dbModule, 'withTransaction').mockImplementationOnce(async (fn) => {
+      events.push('tx_begin');
+      const res = await fn({} as unknown as PoolClient);
+      events.push('tx_commit');
+      return res;
+    });
+    const createSpy = vi.spyOn(chatRepository, 'createWithClient').mockImplementationOnce(async (_c, input) => {
+      events.push('db_insert');
+      return makeChatMsg({ userId: input.userId, text: input.text });
+    });
+    setDeliveryPublisher({
+      publishBall: () => undefined,
+      publishChatMessage: (msg) => {
+        events.push('ws_broadcast');
+        publishedChats.push(msg);
+      },
+    });
+
+    const res = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${makeToken('real-fan-uuid', 'fan', 'Meera')}`)
+      .send({ text: 'Great batting!', userId: 'spoofed-admin-uuid' });
+
+    expect(res.status).toBe(201);
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ userId: 'real-fan-uuid', matchId: 'demo', text: 'Great batting!' })
+    );
+    expect(events).toEqual(['tx_begin', 'db_insert', 'tx_commit', 'ws_broadcast']);
+    expect(publishedChats).toHaveLength(1);
+    expect(res.body.rateLimit.remaining).toBe(4);
+  });
+
+  it('does NOT broadcast when database commit fails', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    vi.spyOn(chatRepository, 'createWithClient').mockRejectedValueOnce(new Error('DB write failed'));
+
+    const res = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${makeToken('fan-db-fail')}`)
+      .send({ text: 'Hello everyone!' });
+
+    expect(res.status).toBe(500);
+    expect(publishedChats).toHaveLength(0);
+  });
+
+  it('returns paginated chronological chat history without exposing emails, passwords, or tokens', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    const m1 = makeChatMsg({
+      id: '11111111-1111-4111-8111-111111111101',
+      text: 'First!',
+      createdAt: '2026-06-01T12:00:01.000Z',
+    });
+    const m2 = makeChatMsg({
+      id: '11111111-1111-4111-8111-111111111102',
+      text: 'Second!',
+      createdAt: '2026-06-01T12:00:02.000Z',
+    });
+    const listSpy = vi.spyOn(chatRepository, 'listHistory').mockResolvedValueOnce({
+      messages: [m1, m2],
+      pagination: {
+        limit: 2,
+        hasMore: true,
+        nextBefore: m1.createdAt,
+        nextBeforeId: m1.id,
+      },
+    });
+
+    const res = await request(app).get(
+      '/api/matches/demo/chat?limit=2&before=2026-06-01T12:00:10.000Z&beforeId=11111111-1111-4111-8111-111111111199'
+    );
+
+    expect(res.status).toBe(200);
+    expect(listSpy).toHaveBeenCalledWith('demo', {
+      limit: 2,
+      before: '2026-06-01T12:00:10.000Z',
+      beforeId: '11111111-1111-4111-8111-111111111199',
+    });
+    expect(res.body.messages.map((m: ChatMessage) => m.text)).toEqual(['First!', 'Second!']);
+    expect(res.body.pagination.hasMore).toBe(true);
+    expect(res.body.moderation.mode).toBe(env.geminiApiKey ? 'gemini' : 'fallback_rules');
+    expect(res.body.moderation.aiEnabled).toBe(Boolean(env.geminiApiKey));
+    expect(getModerationInfo('')).toEqual({ mode: 'fallback_rules', aiEnabled: false });
+    expect(getModerationInfo('test-key')).toEqual({ mode: 'gemini', aiEnabled: true });
+
+    const serialized = JSON.stringify(res.body);
+    expect(serialized).not.toContain('email');
+    expect(serialized).not.toContain('password');
+    expect(serialized).not.toContain('token');
+
+    // Invalid pagination query rejected cleanly
+    const badLimit = await request(app).get('/api/matches/demo/chat?limit=999');
+    expect(badLimit.status).toBe(400);
+    const badCursor = await request(app).get('/api/matches/demo/chat?before=not-a-date');
+    expect(badCursor.status).toBe(400);
+  });
+
+  it('enforces rolling 5 messages per 10 seconds limit (HTTP 429), blocks multi-tab bursts, and resets after window', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    let seq = 0;
+    vi.spyOn(chatRepository, 'createWithClient').mockImplementation(async (_c, input) => {
+      seq += 1;
+      return makeChatMsg({ id: `msg-${seq}`, text: input.text, userId: input.userId });
+    });
+
+    const token = makeToken('burst-fan');
+
+    // Simulate 6 concurrent requests from multiple browser tabs for the same userId
+    const responses = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        request(app)
+          .post('/api/matches/demo/chat')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ text: `Cheer ${i + 1}` })
+      )
+    );
+
+    const okCount = responses.filter((r) => r.status === 201).length;
+    const limited = responses.filter((r) => r.status === 429);
+    expect(okCount).toBe(5);
+    expect(limited).toHaveLength(1);
+    expect(limited[0].body.code).toBe('RATE_LIMITED');
+    expect(limited[0].headers['retry-after']).toBeDefined();
+    expect(publishedChats).toHaveLength(5);
+
+    // Another user is unaffected
+    const otherRes = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${makeToken('other-fan')}`)
+      .send({ text: 'Great match!' });
+    expect(otherRes.status).toBe(201);
+
+    // Verify rolling window reset with deterministic timestamps
+    const clockStore = new InMemoryRollingWindowStore();
+    for (let i = 0; i < 5; i += 1) {
+      expect((await clockStore.consume('u-clock', 1000 + i * 100)).allowed).toBe(true);
+    }
+    expect((await clockStore.consume('u-clock', 5000)).allowed).toBe(false);
+    // 10.001s after the first hit, one slot opens up
+    expect((await clockStore.consume('u-clock', 11001)).allowed).toBe(true);
+  });
+
+  it('uses PostgreSQL advisory lock and rolling-window query in consumeChatRateLimitWithClient', async () => {
+    const queries: string[] = [];
+    const mockClient = {
+      query: vi.fn(async (sql: string) => {
+        queries.push(sql);
+        if (sql.includes('COUNT(*)')) {
+          return { rows: [{ cnt: '2', oldest_ms: String(Date.now() - 2000) }] };
+        }
+        return { rows: [] };
+      }),
+    } as unknown as PoolClient;
+
+    const res = await consumeChatRateLimitWithClient(mockClient, 'user-pg-1');
+    expect(res.allowed).toBe(true);
+    expect(res.remaining).toBe(2);
+    expect(queries.some((q) => q.includes('pg_advisory_xact_lock'))).toBe(true);
+    expect(queries.some((q) => q.includes('DELETE FROM chat_rate_limits'))).toBe(true);
+    expect(queries.some((q) => q.includes('INSERT INTO chat_rate_limits'))).toBe(true);
+  });
+
+  it('runs Gemini AI moderation when configured: allows cricket talk, blocks abuse (422), and fails closed (503) on outage', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    const createSpy = vi
+      .spyOn(chatRepository, 'createWithClient')
+      .mockImplementation(async (_c, input) => makeChatMsg({ text: input.text }));
+
+    const mockAi: ModerationClientLike = {
+      interactions: {
+        create: vi.fn(async (params: Record<string, unknown>) => {
+          const input = String(params.input ?? '');
+          if (input.includes('you are awful trash')) {
+            return {
+              output_text: JSON.stringify({
+                allowed: false,
+                category: 'harassment',
+                reason: 'Direct personal attack',
+              }),
+            };
+          }
+          if (input.includes('TRIGGER_OUTAGE')) {
+            throw new Error('Upstream 503');
+          }
+          return { output_text: JSON.stringify({ allowed: true, category: 'safe' }) };
+        }),
+      },
+    };
+    setModerationClientOverride(mockAi);
+    const token = makeToken('mod-fan');
+
+    // Normal cricket criticism & cheering allowed
+    const cricketRes = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Terrible bowling that over, Kohli smashed that killer yorker!' });
+    expect(cricketRes.status).toBe(201);
+    expect(cricketRes.body.moderation).toEqual({ mode: 'gemini', aiEnabled: true });
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(publishedChats).toHaveLength(1);
+
+    // Abusive message rejected with 422, NOT persisted, NOT broadcast
+    const abuseRes = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Shut up you are awful trash' });
+    expect(abuseRes.status).toBe(422);
+    expect(abuseRes.body).toEqual({
+      error: 'Message rejected by moderation',
+      code: 'CONTENT_MODERATION_REJECTED',
+    });
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(publishedChats).toHaveLength(1);
+
+    // Upstream provider failure fails closed with 503, NOT persisted, NOT broadcast
+    const outageRes = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'TRIGGER_OUTAGE message' });
+    expect(outageRes.status).toBe(503);
+    expect(outageRes.body.code).toBe('MODERATION_UNAVAILABLE');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(publishedChats).toHaveLength(1);
+  });
+
+  it('fallback rule filter blocks abuse/threats/spam while allowing normal cricket discussion', async () => {
+    expect(moderateWithFallbackRules('What a six! IND on fire!').allowed).toBe(true);
+    expect(moderateWithFallbackRules('Terrible drop, absolute killer yorker!').allowed).toBe(true);
+    expect(moderateWithFallbackRules('We destroyed the stumps in the 18th over').allowed).toBe(true);
+
+    expect(moderateWithFallbackRules('I will kill you').allowed).toBe(false);
+    expect(moderateWithFallbackRules('You are an idiot').allowed).toBe(false);
+    expect(moderateWithFallbackRules('Free crypto tips at bit.ly/scam').allowed).toBe(false);
+    expect(moderateWithFallbackRules('a'.repeat(30)).allowed).toBe(false);
+
+    // Explicitly verify moderateChatMessage uses fallback_rules when apiKey is empty and no client override is active
+    setModerationClientOverride(null);
+    const fb = await moderateChatMessage('Great cover drive!', { apiKey: '' });
+    expect(fb.allowed).toBe(true);
+    expect(fb.provider).toBe('fallback_rules');
+  });
+
+  it('broadcasts chat messages strictly to the matching WebSocket room and validates payloads on the client', async () => {
+    const server = http.createServer();
+    const wsHub: MatchWsHub = attachMatchWebSocketHub(server, ['http://localhost:3000']);
+
+    vi.spyOn(matchRepository, 'findById').mockImplementation(async (id) => makeMatch(id));
+    vi.spyOn(ballRepository, 'getMaxSeq').mockResolvedValue(0);
+    vi.spyOn(ballRepository, 'listSince').mockResolvedValue([]);
+    vi.spyOn(ballRepository, 'listAllForMatch').mockResolvedValue([]);
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    const demoReceived: WebSocketInboundMessage[] = [];
+    const otherReceived: WebSocketInboundMessage[] = [];
+
+    const connectClient = (matchId: string, bucket: WebSocketInboundMessage[]) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=${matchId}&since=0`);
+        ws.on('error', reject);
+        ws.on('message', (data) => {
+          const msg = JSON.parse(data.toString()) as WebSocketInboundMessage;
+          bucket.push(msg);
+          if (msg.type === 'match_state') resolve(ws);
+        });
+      });
+
+    const demoClient = await connectClient('demo', demoReceived);
+    const otherClient = await connectClient('match-2', otherReceived);
+
+    const chatMsg = makeChatMsg({ id: 'chat-ws-1', matchId: 'demo', text: 'BOOM! Six!' });
+    const gotChat = new Promise<void>((resolve) => {
+      demoClient.on('message', (data) => {
+        const msg = JSON.parse(data.toString()) as WebSocketInboundMessage;
+        if (msg.type === 'chat' && msg.message.id === 'chat-ws-1') resolve();
+      });
+    });
+
+    wsHub.publishChatMessage?.(chatMsg);
+    await gotChat;
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(demoReceived.some((m) => m.type === 'chat' && m.message.id === 'chat-ws-1')).toBe(true);
+    expect(otherReceived.some((m) => m.type === 'chat')).toBe(false);
+
+    // MatchStreamClient accepts valid matching chat message and rejects wrong-room or malformed messages
+    const seen: string[] = [];
+    const stream = new MatchStreamClient({
+      matchId: 'demo',
+      getLastSeq: () => 0,
+      onBalls: () => undefined,
+      onChat: (m) => seen.push(m.text),
+      onStatusChange: () => undefined,
+    });
+    stream.handleMessage({ type: 'chat', matchId: 'demo', message: chatMsg });
+    stream.handleMessage({
+      type: 'chat',
+      matchId: 'other',
+      message: makeChatMsg({ id: 'wrong-room', matchId: 'other', text: 'Should ignore' }),
+    });
+    stream.handleMessage({
+      type: 'chat',
+      matchId: 'demo',
+      message: { id: 'broken' } as unknown as ChatMessage,
+    });
+    expect(seen).toEqual(['BOOM! Six!']);
+
+    demoClient.close();
+    otherClient.close();
+    await wsHub.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('provides an additive, non-destructive 002_chat_phase9.sql migration', () => {
+    const migrationPath = path.resolve(
+      process.cwd(),
+      'server/src/database/migrations/002_chat_phase9.sql'
+    );
+    expect(fs.existsSync(migrationPath)).toBe(true);
+    const sql = fs.readFileSync(migrationPath, 'utf8');
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS chat_rate_limits');
+    expect(sql).toContain('idx_chat_messages_match_approved_created_id');
+    expect(sql.toUpperCase()).not.toMatch(/\b(DROP TABLE|TRUNCATE|DELETE FROM)\b/);
+  });
+});
