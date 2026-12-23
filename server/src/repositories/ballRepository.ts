@@ -176,4 +176,19 @@ export const ballRepository = {
     );
     return toBallEvent(result.rows[0]);
   },
+
+  async updateCommentary(
+    matchId: string,
+    seq: number,
+    commentary: string,
+    source: 'ai' | 'fallback'
+  ): Promise<void> {
+    await query(
+      `UPDATE balls
+       SET commentary = $3,
+           commentary_source = $4
+       WHERE match_id = $1 AND seq = $2`,
+      [matchId, seq, commentary, source]
+    );
+  },
 };

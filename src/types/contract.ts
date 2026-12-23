@@ -183,6 +183,25 @@ export interface AskMatchQAItem {
   askedAt: string;
 }
 
+export type LiveCommentarySource = 'ai' | 'fallback';
+
+export interface LiveCommentaryRecord {
+  id: string;
+  matchId: string;
+  ballSeq: number;
+  innings: 1 | 2;
+  overNumber: number; // 0-indexed over number matching BallEvent.over
+  contextLabel: string;
+  commentary: string;
+  source: LiveCommentarySource;
+  createdAt: string;
+}
+
+export interface CommentaryHistoryResponse {
+  commentary: LiveCommentaryRecord[];
+  lastSeq: number;
+}
+
 export interface ScoreboardSnapshot {
   matchId: string;
   status: MatchStatus;
@@ -261,6 +280,7 @@ export type WebSocketInboundMessage =
       scoredCount?: number;
     }
   | { type: 'leaderboard_updated'; matchId: string; leaderboard: LeaderboardEntry[] }
+  | { type: 'commentary'; matchId: string; commentary: LiveCommentaryRecord }
   | { type: 'error'; message: string };
 
 export type StreamStatus =

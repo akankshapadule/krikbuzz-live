@@ -10,6 +10,7 @@ import { env } from '../src/config/env.ts';
 import { setDeliveryPublisher } from '../src/realtime/broadcaster.ts';
 import { attachMatchWebSocketHub, type MatchWsHub } from '../src/realtime/wsHub.ts';
 import { ballRepository } from '../src/repositories/ballRepository.ts';
+import { commentaryRepository } from '../src/repositories/commentaryRepository.ts';
 import { matchRepository } from '../src/repositories/matchRepository.ts';
 import { predictionRepository } from '../src/repositories/predictionRepository.ts';
 import { matchService } from '../src/services/matchService.ts';
@@ -464,7 +465,11 @@ describe('Phase 8 Auto-Scoring Integration, Reset History Preservation & WebSock
       makeMatch({ status: 'completed' })
     );
     vi.spyOn(ballRepository, 'deleteAllForMatchWithClient').mockResolvedValue();
+    const deleteCommentarySpy = vi
+      .spyOn(commentaryRepository, 'deleteAllForMatchWithClient')
+      .mockResolvedValue();
     await matchService.simulateAutoTick('demo', { loopOnComplete: true });
+    expect(deleteCommentarySpy).toHaveBeenCalledTimes(1);
     expect(storedPredictions[0].status).toBe('scored');
     expect(storedPredictions[0].pointsAwarded).toBe(10);
   });

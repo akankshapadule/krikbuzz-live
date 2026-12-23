@@ -2,6 +2,7 @@ import type {
   BallEvent,
   ChatMessage,
   LeaderboardEntry,
+  LiveCommentaryRecord,
   MatchSummary,
   PredictionBucket,
   ScoreboardSnapshot,
@@ -25,6 +26,7 @@ export interface MatchSocketOptions {
     details?: { actualRuns?: number; actualBucket?: PredictionBucket; scoredCount?: number }
   ) => void;
   onLeaderboardUpdated?: (leaderboard: LeaderboardEntry[]) => void;
+  onCommentary?: (commentary: LiveCommentaryRecord) => void;
   onStatusChange: (status: StreamStatus, detail?: string) => void;
 }
 
@@ -237,6 +239,23 @@ export class MatchStreamClient {
 
     if (message.type === 'leaderboard_updated' && this.options.onLeaderboardUpdated) {
       this.options.onLeaderboardUpdated(message.leaderboard);
+      return;
+    }
+
+    if (message.type === 'commentary' && this.options.onCommentary) {
+      const c = message.commentary;
+      if (
+        c &&
+        typeof c.id === 'string' &&
+        typeof c.matchId === 'string' &&
+        typeof c.ballSeq === 'number' &&
+        typeof c.commentary === 'string' &&
+        (c.source === 'ai' || c.source === 'fallback') &&
+        typeof c.createdAt === 'string' &&
+        c.matchId === this.options.matchId
+      ) {
+        this.options.onCommentary(c);
+      }
       return;
     }
 

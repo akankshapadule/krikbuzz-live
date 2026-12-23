@@ -2,11 +2,13 @@ import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { env } from '../config/env.ts';
 import { ballRepository } from '../repositories/ballRepository.ts';
+import { commentaryRepository } from '../repositories/commentaryRepository.ts';
 import { matchRepository } from '../repositories/matchRepository.ts';
 import { buildScoreboardSnapshot } from '../services/cricketSimulator.ts';
 import type { CommittedDeliveryPublisher } from './broadcaster.ts';
 import type {
   BallEvent,
+  LiveCommentaryRecord,
   MatchSummary,
   ScoreboardSnapshot,
   WebSocketInboundMessage,
@@ -24,6 +26,7 @@ interface SubscribedClient {
   replaying: boolean;
   lastSentSeq: number;
   liveQueue: QueuedLiveEvent[];
+  commentaryQueue: LiveCommentaryRecord[];
   isAlive: boolean;
 }
 
@@ -127,12 +130,32 @@ export function attachMatchWebSocketHub(
       return;
     }
 
+    const rawCommentarySince = parsedUrl.searchParams.get('commentarySince');
+    let commentarySinceSeq: number | null = null;
+    if (rawCommentarySince !== null && rawCommentarySince.trim() !== '') {
+      const parsedCommentarySince = Number(rawCommentarySince);
+      if (
+        !Number.isInteger(parsedCommentarySince) ||
+        parsedCommentarySince < 0 ||
+        !Number.isSafeInteger(parsedCommentarySince)
+      ) {
+        safeSend(socket, {
+          type: 'error',
+          message: 'Query parameter commentarySince must be a non-negative integer.',
+        });
+        socket.close(1008, 'Invalid commentarySince');
+        return;
+      }
+      commentarySinceSeq = parsedCommentarySince;
+    }
+
     const client: SubscribedClient = {
       socket,
       matchId,
       replaying: true,
       lastSentSeq: sinceSeq,
       liveQueue: [],
+      commentaryQueue: [],
       isAlive: true,
     };
 
@@ -250,6 +273,45 @@ export function attachMatchWebSocketHub(
           }
         }
 
+        // Replay missed AI/fallback commentary entries safely without ever blocking ball streaming
+        const effectiveCommentarySince = rolledOver
+          ? 0
+          : commentarySinceSeq !== null
+          ? commentarySinceSeq
+          : effectiveSinceSeq;
+        const sentCommentarySeqs = new Set<number>();
+        if (typeof commentaryRepository.listSince === 'function') {
+          try {
+            const missedCommentary = await commentaryRepository.listSince(
+              matchId,
+              effectiveCommentarySince,
+              200
+            );
+            for (const entry of missedCommentary) {
+              if (!sentCommentarySeqs.has(entry.ballSeq)) {
+                safeSend(socket, { type: 'commentary', matchId, commentary: entry });
+                sentCommentarySeqs.add(entry.ballSeq);
+              }
+            }
+          } catch (commentaryErr) {
+            console.warn(
+              '[ws] Commentary replay failed (non-fatal):',
+              commentaryErr instanceof Error ? commentaryErr.message : 'Unknown error'
+            );
+          }
+        }
+
+        const pendingCommentary = client.commentaryQueue
+          .filter((entry) => !sentCommentarySeqs.has(entry.ballSeq))
+          .sort((a, b) => a.ballSeq - b.ballSeq);
+        client.commentaryQueue = [];
+        for (const entry of pendingCommentary) {
+          if (!sentCommentarySeqs.has(entry.ballSeq)) {
+            safeSend(socket, { type: 'commentary', matchId, commentary: entry });
+            sentCommentarySeqs.add(entry.ballSeq);
+          }
+        }
+
         client.replaying = false;
       } catch (err) {
         console.error(
@@ -315,6 +377,7 @@ export function attachMatchWebSocketHub(
         continue;
       }
       client.liveQueue = [];
+      client.commentaryQueue = [];
       client.lastSentSeq = 0;
       safeSend(client.socket, {
         type: 'match_reset',
@@ -354,6 +417,26 @@ export function attachMatchWebSocketHub(
         matchId: message.matchId,
         message,
       });
+    },
+    publishCommentary(commentary) {
+      const set = rooms.get(commentary.matchId);
+      if (!set || set.size === 0) return;
+
+      for (const client of set) {
+        if (client.socket.readyState !== WebSocket.OPEN) {
+          removeClient(client);
+          continue;
+        }
+        if (client.replaying) {
+          client.commentaryQueue.push(commentary);
+          continue;
+        }
+        safeSend(client.socket, {
+          type: 'commentary',
+          matchId: commentary.matchId,
+          commentary,
+        });
+      }
     },
     getSubscriberCount(matchId?: string): number {
       if (matchId) return rooms.get(matchId)?.size ?? 0;

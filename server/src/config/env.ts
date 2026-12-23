@@ -35,6 +35,18 @@ const EnvSchema = z.object({
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.coerce.number().int().min(1000).max(30000).default(12000)
   ),
+  GEMINI_COMMENTARY_MODEL: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.string().trim().min(1).default('gemini-3.5-flash-lite')
+  ),
+  GEMINI_COMMENTARY_TIMEOUT_MS: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(1000).max(30000).default(8000)
+  ),
+  GEMINI_COMMENTARY_MATCH_ID: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.string().trim().min(1).max(64).optional()
+  ),
 });
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
@@ -65,6 +77,9 @@ export interface AppConfig {
   geminiModerationTimeoutMs: number;
   geminiAskModel: string;
   geminiAskTimeoutMs: number;
+  geminiCommentaryModel: string;
+  geminiCommentaryTimeoutMs: number;
+  geminiCommentaryMatchId: string;
   isProduction: boolean;
 }
 
@@ -130,6 +145,9 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     geminiModerationTimeoutMs: raw.GEMINI_MODERATION_TIMEOUT_MS,
     geminiAskModel: raw.GEMINI_ASK_MODEL,
     geminiAskTimeoutMs: raw.GEMINI_ASK_TIMEOUT_MS,
+    geminiCommentaryModel: raw.GEMINI_COMMENTARY_MODEL,
+    geminiCommentaryTimeoutMs: raw.GEMINI_COMMENTARY_TIMEOUT_MS,
+    geminiCommentaryMatchId: raw.GEMINI_COMMENTARY_MATCH_ID ?? raw.AUTO_SIMULATE_MATCH_ID,
     isProduction,
   };
 }

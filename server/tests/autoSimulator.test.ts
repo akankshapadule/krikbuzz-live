@@ -7,6 +7,7 @@ import { loadConfig } from '../src/config/env.ts';
 import { setDeliveryPublisher } from '../src/realtime/broadcaster.ts';
 import { attachMatchWebSocketHub, type MatchWsHub } from '../src/realtime/wsHub.ts';
 import { ballRepository } from '../src/repositories/ballRepository.ts';
+import { commentaryRepository } from '../src/repositories/commentaryRepository.ts';
 import { matchRepository } from '../src/repositories/matchRepository.ts';
 import {
   AutoMatchSimulator,
@@ -444,6 +445,9 @@ describe('Phase 7 Transactional Auto-Tick, Advisory Lock & Rollover', () => {
       .mockImplementation(async () => {
         events.push('db:deleteBalls');
       });
+    const deleteCommentarySpy = vi
+      .spyOn(commentaryRepository, 'deleteAllForMatchWithClient')
+      .mockResolvedValue();
     vi.spyOn(matchRepository, 'updateState').mockImplementation(async (_c, _id, patch, lastSeq) => {
       events.push('db:resetMatch');
       return { ...completedMatch, ...patch, lastSeq };
@@ -454,6 +458,7 @@ describe('Phase 7 Transactional Auto-Tick, Advisory Lock & Rollover', () => {
       loopOnComplete: true,
     });
     expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteCommentarySpy).toHaveBeenCalledTimes(1);
     expect(result.action).toBe('reset');
     if (result.action === 'reset') {
       expect(result.match.status).toBe('live');

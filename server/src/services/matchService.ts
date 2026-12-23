@@ -9,8 +9,10 @@ import {
   type PredictionScoredEvent,
 } from '../realtime/broadcaster.ts';
 import { ballRepository } from '../repositories/ballRepository.ts';
+import { commentaryRepository } from '../repositories/commentaryRepository.ts';
 import { matchRepository } from '../repositories/matchRepository.ts';
 import { predictionRepository } from '../repositories/predictionRepository.ts';
+import { commentaryService } from './commentaryService.ts';
 import { buildScoreboardSnapshot, planNextDelivery } from './cricketSimulator.ts';
 import { evaluateOverLifecycleAfterBall } from './predictionEngine.ts';
 import type {
@@ -224,6 +226,15 @@ export const matchService = {
       committed.response.scoreboard
     );
     emitPostCommitPredictionEvents(committed.predictionEvents);
+    try {
+      commentaryService.scheduleForBall(
+        committed.response.ball,
+        committed.response.match,
+        committed.response.scoreboard
+      );
+    } catch {
+      // Never let commentary scheduling affect simulation or HTTP response
+    }
     return committed.response;
   },
 
@@ -278,8 +289,11 @@ export const matchService = {
             return { result: { action: 'skipped_completed' }, predictionEvents: null };
           }
           const initialTeams = resolveInitialTeams(lockedMatch);
-          // Only delete balls for this match; prediction history is preserved permanently
+          // Only delete balls & commentary for this match; prediction history is preserved permanently
           await ballRepository.deleteAllForMatchWithClient(client, matchId);
+          if (typeof commentaryRepository.deleteAllForMatchWithClient === 'function') {
+            await commentaryRepository.deleteAllForMatchWithClient(client, matchId);
+          }
           const resetMatch = await matchRepository.updateState(
             client,
             matchId,
@@ -345,6 +359,15 @@ export const matchService = {
       );
       if (committed.predictionEvents) {
         emitPostCommitPredictionEvents(committed.predictionEvents);
+      }
+      try {
+        commentaryService.scheduleForBall(
+          committed.result.ball,
+          committed.result.match,
+          committed.result.scoreboard
+        );
+      } catch {
+        // Never let commentary scheduling affect the automatic simulator tick
       }
     } else if (committed.result.action === 'reset') {
       publishCommittedReset(committed.result.match, committed.result.scoreboard);

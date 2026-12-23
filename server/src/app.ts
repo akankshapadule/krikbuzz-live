@@ -8,6 +8,7 @@ import { globalLimiter } from './middleware/rateLimiter.ts';
 import { askRoutes } from './routes/askRoutes.ts';
 import { authRoutes } from './routes/authRoutes.ts';
 import { chatRoutes } from './routes/chatRoutes.ts';
+import { commentaryRoutes } from './routes/commentaryRoutes.ts';
 import { matchRoutes } from './routes/matchRoutes.ts';
 import { predictionRoutes } from './routes/predictionRoutes.ts';
 import { ForbiddenError, NotFoundError } from './utils/errors.ts';
@@ -73,6 +74,7 @@ export function createApp(): Express {
   app.use('/api/matches', matchRoutes);
   app.use('/api/matches', predictionRoutes);
   app.use('/api/matches', chatRoutes);
+  app.use('/api/matches', commentaryRoutes);
   app.use('/api/matches', askRoutes);
 
   app.use('/api/*', (_req, _res, next) => {

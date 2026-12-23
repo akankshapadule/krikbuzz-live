@@ -2,6 +2,7 @@ import type {
   AskMatchResponse,
   AuthResponse,
   ChatHistoryResponse,
+  CommentaryHistoryResponse,
   HealthResponse,
   LeaderboardEntry,
   MatchDetailResponse,
@@ -278,6 +279,20 @@ export const apiClient = {
     });
   },
 
+  getCommentary(
+    matchId: string,
+    options: { since?: number; limit?: number; signal?: AbortSignal } = {}
+  ): Promise<CommentaryHistoryResponse> {
+    const params = new URLSearchParams();
+    if (options.since !== undefined) params.set('since', String(options.since));
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    const qs = params.toString();
+    return requestJson<CommentaryHistoryResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/commentary${qs ? `?${qs}` : ''}`,
+      { timeoutMs: 10_000, signal: options.signal }
+    );
+  },
+
   simulateBall(
     matchId: string,
     body: SimulateBallRequest,
@@ -293,3 +308,4 @@ export const apiClient = {
     );
   },
 };
+

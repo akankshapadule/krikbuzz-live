@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AdminControls } from './components/AdminControls';
-import { AICommentaryCard } from './components/ai/AICommentaryCard';
+import { LiveCommentaryPanel } from './components/ai/LiveCommentaryPanel';
 import { AskMatchPanel } from './components/AskMatchPanel';
 import { ChatPanel } from './components/ChatPanel';
 import { CommentaryFeed } from './components/CommentaryFeed';
@@ -173,6 +173,11 @@ export default function App() {
     reconcileChat,
     loadOlderChat,
     retryLoadChat,
+    commentary,
+    commentaryLoading,
+    commentaryError,
+    commentaryPendingBallSeq,
+    retryLoadCommentary,
     askHistory,
     askMatchQuestion,
     clearAskHistory,
@@ -360,10 +365,13 @@ export default function App() {
                       </div>
 
                       <aside className="xl:col-span-4 space-y-6">
-                        <AICommentaryCard
-                          items={PREVIEW_AI_COMMENTARY.filter(
-                            (i) => i.matchId === selectedMatch.id
-                          )}
+                        <LiveCommentaryPanel
+                          items={commentary}
+                          loading={commentaryLoading}
+                          pendingBallSeq={commentaryPendingBallSeq}
+                          error={commentaryError}
+                          dataMode={dataMode}
+                          onRetry={retryLoadCommentary}
                         />
                         <OverMomentumStrip
                           overs={matchState.currentScorecard?.overSummaries ?? []}

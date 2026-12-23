@@ -12,6 +12,7 @@ import { computeMatchState, mergeBallsBySeq, scorePredictionBucket } from '../do
 import { ApiError, apiClient, isAbortError, isTimeoutError } from '../services/apiClient';
 import { MatchStreamClient } from '../services/matchSocket';
 import {
+  PREVIEW_AI_COMMENTARY,
   PREVIEW_BALLS,
   PREVIEW_CHAT_MESSAGES,
   PREVIEW_LEADERBOARD,
@@ -28,6 +29,7 @@ import type {
   ChatPagination,
   ExtraType,
   LeaderboardEntry,
+  LiveCommentaryRecord,
   MatchSummary,
   PredictionBucket,
   PredictionRecord,
@@ -43,6 +45,49 @@ const RATE_LIMIT_MAX = 5;
 const RATE_LIMIT_WINDOW_MS = 10_000;
 const CHAT_MAX_LENGTH = 500;
 const CHAT_PAGE_SIZE = 50;
+const COMMENTARY_LIMIT = 30;
+const COMMENTARY_MAX_IN_MEMORY = 60;
+
+function buildPreviewCommentaryMap(): Record<string, LiveCommentaryRecord[]> {
+  const byMatch: Record<string, LiveCommentaryRecord[]> = {};
+  for (const item of PREVIEW_AI_COMMENTARY) {
+    const entry: LiveCommentaryRecord = {
+      id: item.id,
+      matchId: item.matchId,
+      ballSeq: 0,
+      innings: 2,
+      overNumber: 14,
+      contextLabel: item.contextLabel,
+      commentary: item.text,
+      source: 'fallback',
+      createdAt: item.timestamp,
+    };
+    const existing = byMatch[item.matchId] ?? [];
+    byMatch[item.matchId] = [...existing, entry];
+  }
+  return byMatch;
+}
+
+function mergeCommentaryBySeq(
+  existing: LiveCommentaryRecord[],
+  incoming: LiveCommentaryRecord[]
+): LiveCommentaryRecord[] {
+  const byKey = new Map<string, LiveCommentaryRecord>();
+  for (const entry of existing) {
+    const key = entry.ballSeq > 0 ? `seq:${entry.ballSeq}` : `id:${entry.id}`;
+    byKey.set(key, entry);
+  }
+  for (const entry of incoming) {
+    const key = entry.ballSeq > 0 ? `seq:${entry.ballSeq}` : `id:${entry.id}`;
+    byKey.set(key, entry);
+  }
+  return Array.from(byKey.values())
+    .sort((a, b) => {
+      if (a.ballSeq !== b.ballSeq) return b.ballSeq - a.ballSeq;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    })
+    .slice(0, COMMENTARY_MAX_IN_MEMORY);
+}
 
 function mergeChatMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
   const byId = new Map<string, ChatMessage>();
@@ -89,6 +134,11 @@ export function useMatchCentre() {
   const [chatModeration, setChatModeration] = useState<ChatModerationInfo | null>(null);
   const [chatTimestamps, setChatTimestamps] = useState<number[]>([]);
   const [chatQuotaTick, setChatQuotaTick] = useState<number>(0);
+  const [commentaryByMatch, setCommentaryByMatch] = useState<
+    Record<string, LiveCommentaryRecord[]>
+  >(() => buildPreviewCommentaryMap());
+  const [commentaryLoading, setCommentaryLoading] = useState<boolean>(false);
+  const [commentaryError, setCommentaryError] = useState<string | null>(null);
   const [askHistoryByKey, setAskHistoryByKey] = useState<AskHistoryMap>(() =>
     loadAskHistoryFromSession()
   );
@@ -98,6 +148,7 @@ export function useMatchCentre() {
   }, [askHistoryByKey]);
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
+  const lastCommentarySeqRef = useRef<number>(0);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
   const wasReconnectingRef = useRef<boolean>(false);
   const chatActionAbortRef = useRef<AbortController | null>(null);
@@ -184,6 +235,8 @@ export function useMatchCentre() {
       setPredictions([]);
       setLeaderboard([]);
       setChatMessages([]);
+      setCommentaryByMatch({});
+      setCommentaryError(null);
       if (fetchedMatches.length > 0 && !fetchedMatches.some((m) => m.id === selectedMatchId)) {
         setSelectedMatchId(fetchedMatches[0].id);
       }
@@ -215,6 +268,9 @@ export function useMatchCentre() {
     setChatLoading(false);
     setChatPaginationByMatch({});
     setChatModeration(null);
+    setCommentaryByMatch(buildPreviewCommentaryMap());
+    setCommentaryError(null);
+    setCommentaryLoading(false);
     setStreamStatus('preview');
     setStreamDetail('Explicit Preview Mode · Not persisted to a server');
   }, []);
@@ -239,6 +295,8 @@ export function useMatchCentre() {
           setPredictions([]);
           setLeaderboard([]);
           setChatMessages([]);
+          setCommentaryByMatch({});
+          setCommentaryError(null);
           setStreamStatus('connecting');
           setStreamDetail('REST API connected · Opening live WebSocket stream...');
           return;
@@ -280,10 +338,13 @@ export function useMatchCentre() {
         setLiveError(null);
         setChatLoading(true);
         setChatError(null);
+        setCommentaryLoading(true);
+        setCommentaryError(null);
+        lastCommentarySeqRef.current = 0;
         setStreamStatus('replaying');
         setStreamDetail('Synchronizing persisted deliveries from PostgreSQL...');
 
-        const [detail, replay, lbRes, chatRes] = await Promise.all([
+        const [detail, replay, lbRes, chatRes, commentaryRes] = await Promise.all([
           apiClient.getMatch(matchId, { signal: abortController.signal }),
           apiClient.getBalls(matchId, 0, { signal: abortController.signal }),
           apiClient.getLeaderboard(matchId, 50, 0, { signal: abortController.signal }),
@@ -298,6 +359,14 @@ export function useMatchCentre() {
                     ? err.message
                     : 'Unable to load chat history.'
                 );
+              }
+              return null;
+            }),
+          apiClient
+            .getCommentary(matchId, { limit: COMMENTARY_LIMIT, signal: abortController.signal })
+            .catch((err) => {
+              if (!cancelled && !isAbortError(err)) {
+                setCommentaryError('Unable to load commentary history right now.');
               }
               return null;
             }),
@@ -328,6 +397,16 @@ export function useMatchCentre() {
           setChatModeration(chatRes.moderation);
         }
         setChatLoading(false);
+
+        if (commentaryRes) {
+          const mergedCommentary = mergeCommentaryBySeq([], commentaryRes.commentary);
+          setCommentaryByMatch((prev) => ({
+            ...prev,
+            [matchId]: mergedCommentary,
+          }));
+          lastCommentarySeqRef.current = commentaryRes.lastSeq;
+        }
+        setCommentaryLoading(false);
 
         const initialSeq = merged.length > 0 ? merged[merged.length - 1].seq : 0;
         lastSeqRef.current = initialSeq;
@@ -367,6 +446,12 @@ export function useMatchCentre() {
               ...prev,
               [matchId]: [],
             }));
+            setCommentaryByMatch((prev) => ({
+              ...prev,
+              [matchId]: [],
+            }));
+            lastCommentarySeqRef.current = 0;
+            setCommentaryError(null);
             setMatches((prev) => {
               const exists = prev.some((m) => m.id === resetMatch.id);
               return exists
@@ -445,6 +530,20 @@ export function useMatchCentre() {
               return [...otherMatches, ...mergeChatMessages(roomMsgs, [incomingMsg])];
             });
           },
+          onCommentary: (incomingCommentary) => {
+            if (cancelled) return;
+            setCommentaryByMatch((prev) => ({
+              ...prev,
+              [incomingCommentary.matchId]: mergeCommentaryBySeq(
+                prev[incomingCommentary.matchId] ?? [],
+                [incomingCommentary]
+              ),
+            }));
+            if (incomingCommentary.ballSeq > lastCommentarySeqRef.current) {
+              lastCommentarySeqRef.current = incomingCommentary.ballSeq;
+            }
+            setCommentaryError(null);
+          },
           onStatusChange: (status, detailMsg) => {
             if (cancelled) return;
             if (status === 'reconnecting') {
@@ -468,6 +567,27 @@ export function useMatchCentre() {
                   if (cancelled || isAbortError(err)) return;
                   // Keep current messages visible; user can retry or wait for next sync
                 });
+              // Re-sync missed commentary since our last seen ballSeq
+              void apiClient
+                .getCommentary(matchId, {
+                  since: lastCommentarySeqRef.current,
+                  limit: 100,
+                  signal: abortController.signal,
+                })
+                .then((res) => {
+                  if (cancelled || res.commentary.length === 0) return;
+                  setCommentaryByMatch((prev) => ({
+                    ...prev,
+                    [matchId]: mergeCommentaryBySeq(prev[matchId] ?? [], res.commentary),
+                  }));
+                  if (res.lastSeq > lastCommentarySeqRef.current) {
+                    lastCommentarySeqRef.current = res.lastSeq;
+                  }
+                  setCommentaryError(null);
+                })
+                .catch((err) => {
+                  if (cancelled || isAbortError(err)) return;
+                });
             }
             setStreamStatus(status);
             if (detailMsg) {
@@ -487,6 +607,7 @@ export function useMatchCentre() {
       } catch (err) {
         if (!cancelled && !isAbortError(err)) {
           setChatLoading(false);
+          setCommentaryLoading(false);
           setLiveError(err instanceof Error ? err.message : 'Failed to load match details.');
           setStreamStatus('error');
         }
@@ -1043,6 +1164,32 @@ export function useMatchCentre() {
     [selectedMatch, dataMode]
   );
 
+  const retryLoadCommentary = useCallback(async () => {
+    if (dataMode !== 'live' || !selectedMatch) return;
+    setCommentaryLoading(true);
+    setCommentaryError(null);
+    try {
+      const res = await apiClient.getCommentary(selectedMatch.id, { limit: COMMENTARY_LIMIT });
+      setCommentaryByMatch((prev) => ({
+        ...prev,
+        [selectedMatch.id]: mergeCommentaryBySeq(prev[selectedMatch.id] ?? [], res.commentary),
+      }));
+      if (res.lastSeq > lastCommentarySeqRef.current) {
+        lastCommentarySeqRef.current = res.lastSeq;
+      }
+    } catch (err) {
+      if (!isAbortError(err)) {
+        setCommentaryError(
+          isTimeoutError(err)
+            ? 'Commentary took too long to load. Please retry.'
+            : 'Unable to load commentary right now.'
+        );
+      }
+    } finally {
+      setCommentaryLoading(false);
+    }
+  }, [dataMode, selectedMatch]);
+
   const simulateDelivery = useCallback(
     async (req: SimulateBallRequest): Promise<{ ok: boolean; message: string }> => {
       if (!selectedMatch) {
@@ -1181,6 +1328,21 @@ export function useMatchCentre() {
       }));
       setLastUpdatedSeq(newBall.seq);
       scoreCompletedPreviewPredictions(nextList, selectedMatch.id);
+      const previewCommentary: LiveCommentaryRecord = {
+        id: `preview-comm-${selectedMatch.id}-${newBall.seq}`,
+        matchId: selectedMatch.id,
+        ballSeq: newBall.seq,
+        innings: newBall.innings,
+        overNumber: newBall.over,
+        contextLabel: `Over ${newBall.over}.${newBall.ballInOver} · ${newBall.battingTeam}`,
+        commentary: newBall.commentary,
+        source: 'fallback',
+        createdAt: newBall.timestamp,
+      };
+      setCommentaryByMatch((prev) => ({
+        ...prev,
+        [selectedMatch.id]: mergeCommentaryBySeq(prev[selectedMatch.id] ?? [], [previewCommentary]),
+      }));
 
       return {
         ok: true,
@@ -1214,6 +1376,22 @@ export function useMatchCentre() {
       selectedMatch ? getAskHistoryForMatch(askHistoryByKey, dataMode, selectedMatch.id) : [],
     [askHistoryByKey, dataMode, selectedMatch]
   );
+
+  const activeCommentary = useMemo(
+    () => (selectedMatch ? commentaryByMatch[selectedMatch.id] ?? [] : []),
+    [commentaryByMatch, selectedMatch]
+  );
+
+  const commentaryPendingBallSeq = useMemo(() => {
+    if (dataMode !== 'live' || !selectedMatch || selectedMatch.id !== 'demo') return null;
+    if (activeBalls.length === 0) return null;
+    const latestBallSeq = activeBalls[activeBalls.length - 1].seq;
+    const latestCommentarySeq = activeCommentary.reduce(
+      (max, entry) => Math.max(max, entry.ballSeq),
+      0
+    );
+    return latestBallSeq > latestCommentarySeq ? latestBallSeq : null;
+  }, [dataMode, selectedMatch, activeBalls, activeCommentary]);
 
   return {
     dataMode,
@@ -1252,9 +1430,15 @@ export function useMatchCentre() {
     reconcileChat,
     loadOlderChat,
     retryLoadChat,
+    commentary: activeCommentary,
+    commentaryLoading,
+    commentaryError,
+    commentaryPendingBallSeq,
+    retryLoadCommentary,
     askHistory: activeAskHistory,
     askMatchQuestion,
     clearAskHistory,
     simulateDelivery,
   };
 }
+
