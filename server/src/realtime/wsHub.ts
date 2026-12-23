@@ -1,0 +1,300 @@
+import type { Server as HttpServer } from 'node:http';
+import { WebSocket, WebSocketServer } from 'ws';
+import { env } from '../config/env.ts';
+import { ballRepository } from '../repositories/ballRepository.ts';
+import { matchRepository } from '../repositories/matchRepository.ts';
+import { buildScoreboardSnapshot } from '../services/cricketSimulator.ts';
+import type { CommittedDeliveryPublisher } from './broadcaster.ts';
+import type {
+  BallEvent,
+  MatchSummary,
+  ScoreboardSnapshot,
+  WebSocketInboundMessage,
+} from '../../../src/types/contract.ts';
+
+interface QueuedLiveEvent {
+  ball: BallEvent;
+  match: MatchSummary;
+  scoreboard: ScoreboardSnapshot;
+}
+
+interface SubscribedClient {
+  socket: WebSocket;
+  matchId: string;
+  replaying: boolean;
+  lastSentSeq: number;
+  liveQueue: QueuedLiveEvent[];
+  isAlive: boolean;
+}
+
+export interface MatchWsHub extends CommittedDeliveryPublisher {
+  close(): Promise<void>;
+  getSubscriberCount(matchId?: string): number;
+}
+
+const REPLAY_BATCH_SIZE = 1000;
+const HEARTBEAT_INTERVAL_MS = 25_000;
+
+function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
+  if (!origin) return true;
+  const normalized = origin.trim().replace(/\/+$/, '');
+  return allowedOrigins.includes(normalized);
+}
+
+function safeSend(socket: WebSocket, payload: WebSocketInboundMessage): void {
+  if (socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify(payload));
+  }
+}
+
+export function attachMatchWebSocketHub(
+  httpServer: HttpServer,
+  allowedOrigins: string[] = env.clientOrigins
+): MatchWsHub {
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws',
+    maxPayload: 16 * 1024,
+    verifyClient: ({ origin }, callback) => {
+      if (isOriginAllowed(origin, allowedOrigins)) {
+        callback(true);
+        return;
+      }
+      callback(false, 403, 'Origin not permitted by WebSocket policy.');
+    },
+  });
+
+  const rooms = new Map<string, Set<SubscribedClient>>();
+
+  const addClient = (client: SubscribedClient) => {
+    let set = rooms.get(client.matchId);
+    if (!set) {
+      set = new Set();
+      rooms.set(client.matchId, set);
+    }
+    set.add(client);
+  };
+
+  const removeClient = (client: SubscribedClient) => {
+    const set = rooms.get(client.matchId);
+    if (!set) return;
+    set.delete(client);
+    if (set.size === 0) {
+      rooms.delete(client.matchId);
+    }
+  };
+
+  const heartbeat = setInterval(() => {
+    for (const set of rooms.values()) {
+      for (const client of set) {
+        if (!client.isAlive) {
+          client.socket.terminate();
+          removeClient(client);
+          continue;
+        }
+        client.isAlive = false;
+        if (client.socket.readyState === WebSocket.OPEN) {
+          client.socket.ping();
+        }
+      }
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref();
+
+  wss.on('connection', (socket, req) => {
+    const rawUrl = req.url ?? '/ws';
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, 'http://localhost');
+    } catch {
+      safeSend(socket, { type: 'error', message: 'Invalid WebSocket request URL.' });
+      socket.close(1008, 'Invalid URL');
+      return;
+    }
+
+    const matchId = (parsedUrl.searchParams.get('matchId') ?? '').trim();
+    if (!matchId || matchId.length > 64) {
+      safeSend(socket, { type: 'error', message: 'Query parameter matchId is required.' });
+      socket.close(1008, 'Missing matchId');
+      return;
+    }
+
+    const rawSince = parsedUrl.searchParams.get('since') ?? '0';
+    const sinceSeq = Number(rawSince);
+    if (!Number.isInteger(sinceSeq) || sinceSeq < 0 || !Number.isSafeInteger(sinceSeq)) {
+      safeSend(socket, { type: 'error', message: 'Query parameter since must be a non-negative integer.' });
+      socket.close(1008, 'Invalid since');
+      return;
+    }
+
+    const client: SubscribedClient = {
+      socket,
+      matchId,
+      replaying: true,
+      lastSentSeq: sinceSeq,
+      liveQueue: [],
+      isAlive: true,
+    };
+
+    // Register BEFORE awaiting PostgreSQL replay so live broadcasts arriving during replay
+    // are buffered and flushed strictly in ascending order with zero gaps or duplicates.
+    addClient(client);
+
+    socket.on('pong', () => {
+      client.isAlive = true;
+    });
+
+    socket.on('close', () => {
+      removeClient(client);
+    });
+
+    socket.on('error', () => {
+      removeClient(client);
+    });
+
+    void (async () => {
+      try {
+        const match = await matchRepository.findById(matchId);
+        if (!match) {
+          safeSend(socket, { type: 'error', message: `Match "${matchId}" was not found.` });
+          socket.close(1008, 'Match not found');
+          removeClient(client);
+          return;
+        }
+
+        const replayed: BallEvent[] = [];
+        let cursor = sinceSeq;
+        while (true) {
+          const batch = await ballRepository.listSince(matchId, cursor, REPLAY_BATCH_SIZE);
+          if (batch.length === 0) break;
+          replayed.push(...batch);
+          cursor = batch[batch.length - 1].seq;
+          if (batch.length < REPLAY_BATCH_SIZE) break;
+        }
+
+        if (socket.readyState !== WebSocket.OPEN) {
+          removeClient(client);
+          return;
+        }
+
+        safeSend(socket, {
+          type: 'replay_start',
+          matchId,
+          fromSeq: sinceSeq,
+          count: replayed.length,
+        });
+
+        let maxReplaySeq = sinceSeq;
+        for (const ball of replayed) {
+          if (ball.seq > maxReplaySeq) {
+            safeSend(socket, ball);
+            maxReplaySeq = ball.seq;
+          }
+        }
+
+        safeSend(socket, {
+          type: 'replay_end',
+          matchId,
+          lastSeq: maxReplaySeq,
+        });
+
+        client.lastSentSeq = maxReplaySeq;
+
+        // Flush authoritative current state summary for matches with no new balls or status updates
+        const snapshotBalls =
+          sinceSeq === 0 ? replayed : await ballRepository.listAllForMatch(matchId);
+        const latestMatch = (await matchRepository.findById(matchId)) ?? match;
+        safeSend(socket, {
+          type: 'match_state',
+          matchId,
+          match: latestMatch,
+          scoreboard: buildScoreboardSnapshot(latestMatch, snapshotBalls),
+        });
+
+        // Flush any live deliveries committed while replay was running (strictly ascending, deduped)
+        const pending = client.liveQueue
+          .filter((item) => item.ball.seq > client.lastSentSeq)
+          .sort((a, b) => a.ball.seq - b.ball.seq);
+        client.liveQueue = [];
+
+        for (const item of pending) {
+          if (item.ball.seq > client.lastSentSeq) {
+            safeSend(socket, item.ball);
+            safeSend(socket, {
+              type: 'match_state',
+              matchId: item.ball.matchId,
+              match: item.match,
+              scoreboard: item.scoreboard,
+            });
+            client.lastSentSeq = item.ball.seq;
+          }
+        }
+
+        client.replaying = false;
+      } catch (err) {
+        console.error(
+          '[ws] Replay initialization failed:',
+          err instanceof Error ? err.message : 'Unknown error'
+        );
+        if (socket.readyState === WebSocket.OPEN) {
+          safeSend(socket, { type: 'error', message: 'Unable to synchronize match stream.' });
+          socket.close(1011, 'Replay error');
+        }
+        removeClient(client);
+      }
+    })();
+  });
+
+  const publishBall = (ball: BallEvent, match: MatchSummary, scoreboard: ScoreboardSnapshot) => {
+    const set = rooms.get(ball.matchId);
+    if (!set || set.size === 0) return;
+
+    for (const client of set) {
+      if (client.socket.readyState !== WebSocket.OPEN) {
+        removeClient(client);
+        continue;
+      }
+      if (client.replaying) {
+        client.liveQueue.push({ ball, match, scoreboard });
+        continue;
+      }
+      if (ball.seq <= client.lastSentSeq) {
+        continue;
+      }
+      safeSend(client.socket, ball);
+      safeSend(client.socket, {
+        type: 'match_state',
+        matchId: ball.matchId,
+        match,
+        scoreboard,
+      });
+      client.lastSentSeq = ball.seq;
+    }
+  };
+
+  return {
+    publishBall,
+    getSubscriberCount(matchId?: string): number {
+      if (matchId) return rooms.get(matchId)?.size ?? 0;
+      let total = 0;
+      for (const set of rooms.values()) total += set.size;
+      return total;
+    },
+    close(): Promise<void> {
+      clearInterval(heartbeat);
+      for (const set of rooms.values()) {
+        for (const client of set) {
+          try {
+            client.socket.close(1001, 'Server shutting down');
+          } catch {
+            // ignore closing error
+          }
+        }
+      }
+      rooms.clear();
+      return new Promise((resolve) => {
+        wss.close(() => resolve());
+      });
+    },
+  };
+}

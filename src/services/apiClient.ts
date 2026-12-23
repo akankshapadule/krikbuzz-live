@@ -1,15 +1,16 @@
 import type {
   AskMatchResponse,
   AuthResponse,
-  BallEvent,
   ChatMessage,
   HealthResponse,
   LeaderboardEntry,
+  MatchDetailResponse,
   MatchSummary,
   PredictionBucket,
   PredictionRecord,
   ReplayBallsResponse,
   SimulateBallRequest,
+  SimulateBallResponse,
 } from '../types/contract';
 
 export class ApiError extends Error {
@@ -95,6 +96,10 @@ export const apiClient = {
     return requestJson<{ matches: MatchSummary[] } | MatchSummary[]>('/api/matches');
   },
 
+  getMatch(matchId: string): Promise<MatchDetailResponse> {
+    return requestJson<MatchDetailResponse>(`/api/matches/${encodeURIComponent(matchId)}`);
+  },
+
   getBalls(matchId: string, since = 0): Promise<ReplayBallsResponse> {
     const qs = new URLSearchParams({ since: String(since) }).toString();
     return requestJson<ReplayBallsResponse>(`/api/matches/${encodeURIComponent(matchId)}/balls?${qs}`);
@@ -148,8 +153,8 @@ export const apiClient = {
     matchId: string,
     body: SimulateBallRequest,
     token: string
-  ): Promise<{ ball: BallEvent }> {
-    return requestJson<{ ball: BallEvent }>(
+  ): Promise<SimulateBallResponse> {
+    return requestJson<SimulateBallResponse>(
       `/api/matches/${encodeURIComponent(matchId)}/simulate`,
       {
         method: 'POST',

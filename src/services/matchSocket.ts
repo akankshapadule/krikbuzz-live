@@ -1,9 +1,18 @@
-import type { BallEvent, ChatMessage, StreamStatus, WebSocketInboundMessage } from '../types/contract';
+import type {
+  BallEvent,
+  ChatMessage,
+  MatchSummary,
+  ScoreboardSnapshot,
+  StreamStatus,
+  WebSocketInboundMessage,
+} from '../types/contract';
 
 export interface MatchSocketOptions {
   matchId: string;
   getLastSeq: () => number;
   onBalls: (balls: BallEvent[]) => void;
+  onMatchState?: (match: MatchSummary, scoreboard: ScoreboardSnapshot) => void;
+  onGapDetected?: (fromSeq: number) => void;
   onChat?: (message: ChatMessage) => void;
   onPredictionScored?: (innings: 1 | 2, over: number) => void;
   onStatusChange: (status: StreamStatus, detail?: string) => void;
@@ -14,9 +23,10 @@ export interface MatchSocketOptions {
  *
  * Ordering guarantee:
  * While the server replays missed events (`replay_start` -> `replay_end`),
- * any live ball events that arrive out-of-order are held in `liveBuffer`,
- * deduplicated against `maxReplaySeq`, and flushed strictly in ascending
- * sequence order once replay completes.
+ * incoming deliveries are buffered, deduplicated against `highestSeqSeen`,
+ * and flushed strictly in ascending sequence order once replay completes.
+ * If a live sequence gap is detected (`seq > highestSeqSeen + 1`),
+ * `onGapDetected(highestSeqSeen)` triggers a REST replay catch-up.
  */
 export class MatchStreamClient {
   private socket: WebSocket | null = null;
@@ -25,7 +35,6 @@ export class MatchStreamClient {
   private manuallyClosed = false;
   private isReplaying = false;
   private replayBuffer: BallEvent[] = [];
-  private liveBuffer: BallEvent[] = [];
   private highestSeqSeen = 0;
   private readonly options: MatchSocketOptions;
 
@@ -52,9 +61,19 @@ export class MatchStreamClient {
     }
   }
 
+  advanceSeq(seq: number): void {
+    if (seq > this.highestSeqSeen) {
+      this.highestSeqSeen = seq;
+    }
+  }
+
   private buildUrl(): string {
-    const rawBase = (import.meta.env.VITE_WS_BASE_URL ?? '').trim().replace(/\/+$/, '');
-    const normalizedBase = rawBase.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+    const rawWsBase = (import.meta.env.VITE_WS_BASE_URL ?? '').trim().replace(/\/+$/, '');
+    const rawApiBase = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
+    const candidateBase = rawWsBase || rawApiBase;
+    const normalizedBase = candidateBase
+      .replace(/^https:\/\//i, 'wss://')
+      .replace(/^http:\/\//i, 'ws://');
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = normalizedBase || `${protocol}//${window.location.host}`;
     const since = Math.max(this.highestSeqSeen, this.options.getLastSeq());
@@ -98,57 +117,67 @@ export class MatchStreamClient {
     };
   }
 
-  private handleMessage(message: WebSocketInboundMessage): void {
+  /** Exposed for unit testing ordering, dedupe, and gap detection. */
+  handleMessage(message: WebSocketInboundMessage): void {
     if (message.type === 'replay_start') {
       this.isReplaying = true;
       this.replayBuffer = [];
-      this.liveBuffer = [];
       this.options.onStatusChange('replaying');
       return;
     }
 
     if (message.type === 'replay_end') {
       this.isReplaying = false;
-      const combined = [...this.replayBuffer, ...this.liveBuffer]
+      const deduped = this.replayBuffer
         .filter((b) => b.seq > this.highestSeqSeen)
         .sort((a, b) => a.seq - b.seq);
 
-      const deduped: BallEvent[] = [];
+      const unique: BallEvent[] = [];
       let prevSeq = this.highestSeqSeen;
-      for (const b of combined) {
+      for (const b of deduped) {
         if (b.seq > prevSeq) {
-          deduped.push(b);
+          unique.push(b);
           prevSeq = b.seq;
         }
       }
 
-      if (deduped.length > 0) {
+      if (unique.length > 0) {
         this.highestSeqSeen = prevSeq;
-        this.options.onBalls(deduped);
+        this.options.onBalls(unique);
+      }
+
+      if (message.lastSeq > this.highestSeqSeen && this.options.onGapDetected) {
+        this.options.onGapDetected(this.highestSeqSeen);
       }
 
       this.replayBuffer = [];
-      this.liveBuffer = [];
       this.options.onStatusChange('live');
       return;
     }
 
     if (message.type === 'ball') {
       if (this.isReplaying) {
-        // Distinguish replayed vs live deliveries using monotonic ordering
-        if (this.replayBuffer.length === 0 || message.seq > this.replayBuffer[this.replayBuffer.length - 1].seq) {
-          this.replayBuffer.push(message);
-        } else {
-          this.liveBuffer.push(message);
-        }
+        this.replayBuffer.push(message);
         return;
       }
 
       if (message.seq <= this.highestSeqSeen) {
         return;
       }
+
+      const expectedNext = this.highestSeqSeen + 1;
+      if (message.seq > expectedNext && this.options.onGapDetected) {
+        // Fill missed deliveries via REST replay while still ingesting this live ball safely
+        this.options.onGapDetected(this.highestSeqSeen);
+      }
+
       this.highestSeqSeen = message.seq;
       this.options.onBalls([message]);
+      return;
+    }
+
+    if (message.type === 'match_state' && this.options.onMatchState) {
+      this.options.onMatchState(message.match, message.scoreboard);
       return;
     }
 
@@ -159,6 +188,11 @@ export class MatchStreamClient {
 
     if (message.type === 'prediction_scored' && this.options.onPredictionScored) {
       this.options.onPredictionScored(message.innings, message.over);
+      return;
+    }
+
+    if (message.type === 'error') {
+      this.options.onStatusChange('error', message.message);
     }
   }
 

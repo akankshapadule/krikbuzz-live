@@ -1,12 +1,22 @@
 import type { NextFunction, Request, Response } from 'express';
+import type { SimulateBallRequest } from '../../../src/types/contract.ts';
 import { matchService } from '../services/matchService.ts';
-import { NotImplementedError } from '../utils/errors.ts';
 
 export const matchController = {
   async list(_req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const matches = await matchService.listMatches();
       res.status(200).json({ matches });
+    } catch (err) {
+      next(err);
+    }
+  },
+
+  async getById(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const matchId = String(req.params.id);
+      const detail = await matchService.getMatchDetail(matchId);
+      res.status(200).json(detail);
     } catch (err) {
       next(err);
     }
@@ -24,17 +34,12 @@ export const matchController = {
     }
   },
 
-  async simulate(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  async simulate(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const matchId = String(req.params.id);
-      await matchService.requireMatch(matchId);
-      // Admin role already verified by authenticate + authorize('admin')
-      // Phase 3 will attach the always-running simulator and WebSocket broadcaster here.
-      next(
-        new NotImplementedError(
-          'Admin access verified. The match simulator and live delivery publishing are scheduled for Phase 3.'
-        )
-      );
+      const body = (req.body ?? {}) as SimulateBallRequest;
+      const result = await matchService.simulateNextBall(matchId, body);
+      res.status(201).json(result);
     } catch (err) {
       next(err);
     }

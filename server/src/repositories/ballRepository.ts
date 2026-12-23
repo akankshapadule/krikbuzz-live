@@ -1,5 +1,7 @@
+import type { PoolClient } from 'pg';
 import { query } from '../config/database.ts';
 import type { BallEvent, ExtraType } from '../../../src/types/contract.ts';
+import type { GeneratedBallInsert } from '../services/cricketSimulator.ts';
 
 interface DbBallRow {
   id: string;
@@ -27,7 +29,7 @@ interface DbBallRow {
   created_at: Date | string;
 }
 
-function toBallEvent(row: DbBallRow): BallEvent {
+export function toBallEvent(row: DbBallRow): BallEvent {
   return {
     type: 'ball',
     seq: Number(row.seq),
@@ -78,5 +80,69 @@ export const ballRepository = {
 
   async listAllForMatch(matchId: string): Promise<BallEvent[]> {
     return this.listSince(matchId, 0, 5000);
+  },
+
+  async listAllForMatchWithClient(client: PoolClient, matchId: string): Promise<BallEvent[]> {
+    const result = await client.query<DbBallRow>(
+      `SELECT *
+       FROM balls
+       WHERE match_id = $1
+       ORDER BY seq ASC`,
+      [matchId]
+    );
+    return result.rows.map(toBallEvent);
+  },
+
+  async getNextSeq(client: PoolClient, matchId: string): Promise<number> {
+    const result = await client.query<{ next_seq: string | number }>(
+      `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
+       FROM balls
+       WHERE match_id = $1`,
+      [matchId]
+    );
+    return Number(result.rows[0].next_seq);
+  },
+
+  async insertWithClient(client: PoolClient, ball: GeneratedBallInsert): Promise<BallEvent> {
+    const result = await client.query<DbBallRow>(
+      `INSERT INTO balls (
+         match_id, seq, innings, over_number, ball_number,
+         batting_team, bowling_team, striker, non_striker, bowler,
+         runs_batter, runs_extras, total_runs, extras_type,
+         is_legal, is_wicket, wicket_type, dismissed_player, fielder,
+         commentary, commentary_source
+       ) VALUES (
+         $1, $2, $3, $4, $5,
+         $6, $7, $8, $9, $10,
+         $11, $12, $13, $14,
+         $15, $16, $17, $18, $19,
+         $20, $21
+       )
+       RETURNING *`,
+      [
+        ball.matchId,
+        ball.seq,
+        ball.innings,
+        ball.overNumber,
+        ball.ballNumber,
+        ball.battingTeam,
+        ball.bowlingTeam,
+        ball.striker,
+        ball.nonStriker,
+        ball.bowler,
+        ball.runsBatter,
+        ball.runsExtras,
+        ball.totalRuns,
+        ball.extrasType,
+        ball.isLegal,
+        ball.isWicket,
+        ball.wicketType,
+        ball.dismissedPlayer,
+        ball.fielder,
+        ball.commentary,
+        ball.commentarySource,
+      ]
+    );
+    return toBallEvent(result.rows[0]);
   },
 };

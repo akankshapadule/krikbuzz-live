@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { createApp } from './app.ts';
 import {
   checkDatabaseHealth,
@@ -6,14 +7,19 @@ import {
   isDatabaseConfigured,
 } from './config/database.ts';
 import { env } from './config/env.ts';
+import { setDeliveryPublisher } from './realtime/broadcaster.ts';
+import { attachMatchWebSocketHub } from './realtime/wsHub.ts';
 
 const app = createApp();
+const server = http.createServer(app);
+const wsHub = attachMatchWebSocketHub(server, env.clientOrigins);
+setDeliveryPublisher(wsHub);
 
 const HOST = '0.0.0.0';
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
-const server = app.listen(env.port, HOST, () => {
-  console.log(`[server] Krikbuzz Live API listening on http://${HOST}:${env.port} (${env.nodeEnv})`);
+server.listen(env.port, HOST, () => {
+  console.log(`[server] Krikbuzz Live API + WebSocket (/ws) listening on http://${HOST}:${env.port} (${env.nodeEnv})`);
   const dbInfo = getSafeDatabaseTargetInfo();
   console.log('[db] Target config:', JSON.stringify(dbInfo));
   if (!isDatabaseConfigured()) {
@@ -43,13 +49,22 @@ let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[server] Received ${signal}. Closing HTTP server and PostgreSQL pool...`);
+  console.log(`[server] Received ${signal}. Closing WebSocket hub, HTTP server, and PostgreSQL pool...`);
 
   const forceExitTimer = setTimeout(() => {
     console.error('[server] Graceful shutdown timed out; forcing exit.');
     process.exit(1);
   }, SHUTDOWN_TIMEOUT_MS);
   forceExitTimer.unref();
+
+  try {
+    await wsHub.close();
+  } catch (wsErr) {
+    console.error(
+      '[server] Error closing WebSocket hub:',
+      wsErr instanceof Error ? wsErr.message : 'Unknown error'
+    );
+  }
 
   server.close(async (closeErr) => {
     if (closeErr) {

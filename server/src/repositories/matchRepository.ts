@@ -1,5 +1,7 @@
+import type { PoolClient } from 'pg';
 import { query } from '../config/database.ts';
 import type { MatchStatus, MatchSummary } from '../../../src/types/contract.ts';
+import type { MatchStatePatch } from '../services/cricketSimulator.ts';
 
 interface DbMatchRow {
   id: string;
@@ -23,10 +25,10 @@ interface DbMatchRow {
   current_innings: 1 | 2;
   batting_team_code: string;
   bowling_team_code: string;
-  last_seq: string | number | null;
+  last_seq?: string | number | null;
 }
 
-function toMatchSummary(row: DbMatchRow): MatchSummary {
+function toMatchSummary(row: DbMatchRow, lastSeqOverride?: number): MatchSummary {
   return {
     id: row.id,
     title: row.title,
@@ -54,7 +56,7 @@ function toMatchSummary(row: DbMatchRow): MatchSummary {
     ],
     targetScore: row.target_score,
     resultText: row.result_text,
-    lastSeq: row.last_seq ? Number(row.last_seq) : 0,
+    lastSeq: lastSeqOverride ?? (row.last_seq ? Number(row.last_seq) : 0),
     currentInnings: row.current_innings,
     battingTeamCode: row.batting_team_code,
     bowlingTeamCode: row.bowling_team_code,
@@ -79,7 +81,7 @@ export const matchRepository = {
          END,
          m.created_at ASC`
     );
-    return result.rows.map(toMatchSummary);
+    return result.rows.map((r) => toMatchSummary(r));
   },
 
   async findById(id: string): Promise<MatchSummary | null> {
@@ -95,5 +97,48 @@ export const matchRepository = {
       [id]
     );
     return result.rows[0] ? toMatchSummary(result.rows[0]) : null;
+  },
+
+  /** Lock a single match row inside a transaction to serialize sequence assignment and state updates. */
+  async findByIdForUpdate(client: PoolClient, id: string): Promise<MatchSummary | null> {
+    const result = await client.query<DbMatchRow>(
+      `SELECT *
+       FROM matches
+       WHERE id = $1
+       FOR UPDATE`,
+      [id]
+    );
+    return result.rows[0] ? toMatchSummary(result.rows[0], 0) : null;
+  },
+
+  async updateState(
+    client: PoolClient,
+    matchId: string,
+    patch: MatchStatePatch,
+    lastSeq: number
+  ): Promise<MatchSummary> {
+    const result = await client.query<DbMatchRow>(
+      `UPDATE matches
+       SET
+         status = $2,
+         current_innings = $3,
+         batting_team_code = $4,
+         bowling_team_code = $5,
+         target_score = $6,
+         result_text = $7,
+         updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        matchId,
+        patch.status,
+        patch.currentInnings,
+        patch.battingTeamCode,
+        patch.bowlingTeamCode,
+        patch.targetScore,
+        patch.resultText,
+      ]
+    );
+    return toMatchSummary(result.rows[0], lastSeq);
   },
 };

@@ -21,10 +21,22 @@ vi.mock('../src/repositories/userRepository.ts', () => ({
   },
 }));
 
+vi.mock('../src/config/database.ts', async () => {
+  const actual = await vi.importActual<typeof import('../src/config/database.ts')>(
+    '../src/config/database.ts'
+  );
+  return {
+    ...actual,
+    withTransaction: vi.fn(async (fn: (client: unknown) => Promise<unknown>) => fn({})),
+  };
+});
+
 vi.mock('../src/repositories/matchRepository.ts', () => ({
   matchRepository: {
     listAll: vi.fn(),
     findById: vi.fn(),
+    findByIdForUpdate: vi.fn(),
+    updateState: vi.fn(),
   },
 }));
 
@@ -32,6 +44,9 @@ vi.mock('../src/repositories/ballRepository.ts', () => ({
   ballRepository: {
     listSince: vi.fn(),
     listAllForMatch: vi.fn(),
+    listAllForMatchWithClient: vi.fn(),
+    getNextSeq: vi.fn(),
+    insertWithClient: vi.fn(),
   },
 }));
 
@@ -246,6 +261,22 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
     expect(res.body.matches[0].id).toBe('demo');
   });
 
+  it('GET /api/matches/:id returns match detail + scoreboard snapshot and 404 when missing', async () => {
+    vi.mocked(matchRepository.findById).mockResolvedValueOnce(null);
+    const missing = await request(app).get('/api/matches/missing');
+    expect(missing.status).toBe(404);
+
+    vi.mocked(matchRepository.findById).mockResolvedValueOnce(DEMO_MATCH);
+    vi.mocked(ballRepository.listAllForMatch).mockResolvedValueOnce(SAMPLE_BALLS);
+    const ok = await request(app).get('/api/matches/demo');
+    expect(ok.status).toBe(200);
+    expect(ok.body.match.id).toBe('demo');
+    expect(ok.body.scoreboard.totalRuns).toBe(5);
+    expect(ok.body.scoreboard.legalBalls).toBe(2);
+    expect(ok.body.scoreboard.overs).toBe('0.2');
+    expect(ok.body.scoreboard.lastSeq).toBe(2);
+  });
+
   it('GET /api/matches/:id/balls?since= validates since, handles 404, and returns replay balls', async () => {
     vi.mocked(matchRepository.findById).mockResolvedValueOnce(null);
     const notFound = await request(app).get('/api/matches/missing/balls?since=0');
@@ -362,7 +393,7 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
     expect(unknownRes.body.grounded).toBe(false);
   });
 
-  it('POST /api/matches/:id/simulate returns 401 unauthenticated, 403 fan, 501 admin', async () => {
+  it('POST /api/matches/:id/simulate returns 401 unauthenticated, 403 fan, 201 admin with scoreboard, and 409 completed', async () => {
     const unauth = await request(app).post('/api/matches/demo/simulate').send({});
     expect(unauth.status).toBe(401);
 
@@ -378,12 +409,70 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
       .send({});
     expect(fanRes.status).toBe(403);
 
-    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(matchRepository.findByIdForUpdate).mockResolvedValueOnce(DEMO_MATCH);
+    vi.mocked(ballRepository.listAllForMatchWithClient).mockResolvedValueOnce(SAMPLE_BALLS);
+    vi.mocked(ballRepository.getNextSeq).mockResolvedValueOnce(3);
+    vi.mocked(ballRepository.insertWithClient).mockImplementationOnce(async (_client, b) => ({
+      type: 'ball',
+      seq: b.seq,
+      id: 'b-3',
+      matchId: b.matchId,
+      innings: b.innings,
+      over: b.overNumber,
+      ballInOver: b.ballNumber,
+      isLegal: b.isLegal,
+      battingTeam: b.battingTeam,
+      bowlingTeam: b.bowlingTeam,
+      striker: b.striker,
+      nonStriker: b.nonStriker,
+      bowler: b.bowler,
+      runsOffBat: b.runsBatter,
+      extraRuns: b.runsExtras,
+      totalRuns: b.totalRuns,
+      extraType: b.extrasType,
+      isBoundaryFour: b.runsBatter === 4,
+      isBoundarySix: b.runsBatter === 6,
+      isWicket: b.isWicket,
+      wicketType: b.wicketType,
+      dismissedBatter: b.dismissedPlayer,
+      fielder: b.fielder,
+      commentary: b.commentary,
+      commentarySource: 'fallback',
+      timestamp: '2026-01-01T00:00:06.000Z',
+    }));
+    vi.mocked(matchRepository.updateState).mockImplementationOnce(async (_client, _id, patch, lastSeq) => ({
+      ...DEMO_MATCH,
+      ...patch,
+      lastSeq,
+    }));
+
     const adminRes = await request(app)
       .post('/api/matches/demo/simulate')
       .set('Authorization', `Bearer ${makeToken('admin')}`)
-      .send({});
-    expect(adminRes.status).toBe(501);
+      .send({ outcome: 'four' });
+    expect(adminRes.status).toBe(201);
+    expect(adminRes.body.ball.seq).toBe(3);
+    expect(adminRes.body.ball.runsOffBat).toBe(4);
+    expect(adminRes.body.scoreboard.totalRuns).toBe(9);
+    expect(adminRes.body.scoreboard.legalBalls).toBe(3);
+    expect(adminRes.body.scoreboard.overs).toBe('0.3');
+
+    const badOutcome = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${makeToken('admin')}`)
+      .send({ outcome: 'not-valid' });
+    expect(badOutcome.status).toBe(400);
+
+    vi.mocked(matchRepository.findByIdForUpdate).mockResolvedValueOnce({
+      ...DEMO_MATCH,
+      status: 'completed',
+      resultText: 'IND won by 5 runs',
+    });
+    const completedRes = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${makeToken('admin')}`)
+      .send({ outcome: 'dot' });
+    expect(completedRes.status).toBe(409);
   });
 
   it('POST /api/auth/signup normalizes email, stores a bcrypt hash, and never echoes password', async () => {

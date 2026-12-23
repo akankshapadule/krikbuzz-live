@@ -141,12 +141,57 @@ export interface AskMatchResponse {
   citations?: AskMatchCitation[];
 }
 
+export interface ScoreboardSnapshot {
+  matchId: string;
+  status: MatchStatus;
+  currentInnings: 1 | 2;
+  battingTeam: string;
+  bowlingTeam: string;
+  totalRuns: number;
+  wickets: number;
+  legalBalls: number;
+  overs: string;
+  runRate: number;
+  extras: ExtrasBreakdown;
+  striker: string | null;
+  nonStriker: string | null;
+  bowler: string | null;
+  targetScore: number | null;
+  runsNeeded: number | null;
+  ballsRemaining: number | null;
+  requiredRunRate: number | null;
+  resultText: string | null;
+  lastSeq: number;
+}
+
 export interface SimulateBallRequest {
-  outcome?: 'auto' | 'dot' | 'single' | 'double' | 'four' | 'six' | 'wicket' | 'wide' | 'noball';
+  outcome?:
+    | 'auto'
+    | 'dot'
+    | 'single'
+    | 'double'
+    | 'triple'
+    | 'four'
+    | 'six'
+    | 'wicket'
+    | 'wide'
+    | 'noball';
+}
+
+export interface SimulateBallResponse {
+  ball: BallEvent;
+  match: MatchSummary;
+  scoreboard: ScoreboardSnapshot;
+}
+
+export interface MatchDetailResponse {
+  match: MatchSummary;
+  scoreboard: ScoreboardSnapshot;
 }
 
 export type WebSocketInboundMessage =
   | BallEvent
+  | { type: 'match_state'; matchId: string; match: MatchSummary; scoreboard: ScoreboardSnapshot }
   | { type: 'replay_start'; matchId: string; fromSeq: number; count: number }
   | { type: 'replay_end'; matchId: string; lastSeq: number }
   | { type: 'chat'; message: ChatMessage }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { computeMatchState, mergeBallsBySeq, scorePredictionBucket } from '../domain/cricket';
 import { ApiError, apiClient } from '../services/apiClient';
+import { MatchStreamClient } from '../services/matchSocket';
 import {
   PREVIEW_BALLS,
   PREVIEW_CHAT_MESSAGES,
@@ -52,6 +53,7 @@ export function useMatchCentre() {
   const [chatTimestamps, setChatTimestamps] = useState<number[]>([]);
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
+  const wsClientRef = useRef<MatchStreamClient | null>(null);
 
   const selectedMatch = useMemo(
     () => matches.find((m) => m.id === selectedMatchId) ?? matches[0] ?? null,
@@ -113,8 +115,8 @@ export function useMatchCentre() {
       if (fetchedMatches.length > 0 && !fetchedMatches.some((m) => m.id === selectedMatchId)) {
         setSelectedMatchId(fetchedMatches[0].id);
       }
-      setStreamStatus('offline');
-      setStreamDetail('REST API connected · Realtime WebSockets arrive in Phase 3');
+      setStreamStatus('connecting');
+      setStreamDetail('REST API connected · Opening live WebSocket stream...');
       return true;
     } catch (err) {
       setBackendAvailable(false);
@@ -161,8 +163,8 @@ export function useMatchCentre() {
           setPredictions([]);
           setLeaderboard([]);
           setChatMessages([]);
-          setStreamStatus('offline');
-          setStreamDetail('REST API connected · Realtime WebSockets arrive in Phase 3');
+          setStreamStatus('connecting');
+          setStreamDetail('REST API connected · Opening live WebSocket stream...');
           return;
         }
       } catch {
@@ -182,33 +184,119 @@ export function useMatchCentre() {
     };
   }, []);
 
-  // Fetch persisted balls & leaderboard when in Live Mode (no WebSocket hub until Phase 3)
+  // Fetch persisted match state/balls/leaderboard, then connect live WebSocket with replay-safe `since`.
   useEffect(() => {
-    if (dataMode !== 'live' || !backendAvailable || !selectedMatch) return;
+    if (dataMode !== 'live' || !backendAvailable || !selectedMatchId) {
+      if (wsClientRef.current) {
+        wsClientRef.current.disconnect();
+        wsClientRef.current = null;
+      }
+      return;
+    }
 
     let cancelled = false;
-    const matchId = selectedMatch.id;
+    const matchId = selectedMatchId;
+    lastSeqRef.current = 0;
 
-    async function fetchLiveMatchDetails() {
+    async function fetchAndSubscribe() {
       try {
+        setLiveError(null);
         setStreamStatus('replaying');
-        const [replay, lbRes] = await Promise.all([
+        setStreamDetail('Synchronizing persisted deliveries from PostgreSQL...');
+
+        const [detail, replay, lbRes] = await Promise.all([
+          apiClient.getMatch(matchId),
           apiClient.getBalls(matchId, 0),
           apiClient.getLeaderboard(matchId),
         ]);
         if (cancelled) return;
+
+        setMatches((prev) => {
+          const exists = prev.some((m) => m.id === detail.match.id);
+          return exists
+            ? prev.map((m) => (m.id === detail.match.id ? detail.match : m))
+            : [...prev, detail.match];
+        });
+
+        const merged = mergeBallsBySeq([], replay.balls);
         setBallsByMatch((prev) => ({
           ...prev,
-          [matchId]: mergeBallsBySeq([], replay.balls),
+          [matchId]: merged,
         }));
         const lb = Array.isArray(lbRes) ? lbRes : lbRes.leaderboard;
         setLeaderboard(lb);
-        if (replay.balls.length > 0) {
-          lastSeqRef.current = replay.balls[replay.balls.length - 1].seq;
-          setLastUpdatedSeq(lastSeqRef.current);
+
+        const initialSeq = merged.length > 0 ? merged[merged.length - 1].seq : 0;
+        lastSeqRef.current = initialSeq;
+        if (initialSeq > 0) {
+          setLastUpdatedSeq(initialSeq);
+          storage.setLastSeq(matchId, initialSeq);
         }
-        setStreamStatus('offline');
-        setStreamDetail('Synced from PostgreSQL · Realtime WebSocket hub arrives in Phase 3');
+
+        const socket = new MatchStreamClient({
+          matchId,
+          getLastSeq: () => lastSeqRef.current,
+          onBalls: (incoming) => {
+            if (cancelled || incoming.length === 0) return;
+            setBallsByMatch((prev) => ({
+              ...prev,
+              [matchId]: mergeBallsBySeq(prev[matchId] ?? [], incoming),
+            }));
+            const maxSeq = incoming[incoming.length - 1].seq;
+            if (maxSeq > lastSeqRef.current) {
+              lastSeqRef.current = maxSeq;
+              setLastUpdatedSeq(maxSeq);
+              storage.setLastSeq(matchId, maxSeq);
+            }
+          },
+          onMatchState: (updatedMatch) => {
+            if (cancelled) return;
+            setMatches((prev) => {
+              const exists = prev.some((m) => m.id === updatedMatch.id);
+              return exists
+                ? prev.map((m) => (m.id === updatedMatch.id ? updatedMatch : m))
+                : [...prev, updatedMatch];
+            });
+          },
+          onGapDetected: (fromSeq) => {
+            if (cancelled) return;
+            void apiClient
+              .getBalls(matchId, fromSeq)
+              .then((catchup) => {
+                if (cancelled || catchup.balls.length === 0) return;
+                setBallsByMatch((prev) => ({
+                  ...prev,
+                  [matchId]: mergeBallsBySeq(prev[matchId] ?? [], catchup.balls),
+                }));
+                const maxSeq = catchup.balls[catchup.balls.length - 1].seq;
+                if (maxSeq > lastSeqRef.current) {
+                  lastSeqRef.current = maxSeq;
+                  setLastUpdatedSeq(maxSeq);
+                  storage.setLastSeq(matchId, maxSeq);
+                  socket.advanceSeq(maxSeq);
+                }
+              })
+              .catch(() => {
+                // Next reconnect will retry replay from lastSeqRef.current
+              });
+          },
+          onStatusChange: (status, detailMsg) => {
+            if (cancelled) return;
+            setStreamStatus(status);
+            if (detailMsg) {
+              setStreamDetail(detailMsg);
+            } else if (status === 'live') {
+              setStreamDetail('Live PostgreSQL stream connected');
+            } else if (status === 'replaying') {
+              setStreamDetail('Replaying missed deliveries...');
+            } else if (status === 'connecting') {
+              setStreamDetail('Connecting to live stream...');
+            }
+          },
+        });
+
+        wsClientRef.current = socket;
+        socket.connect();
       } catch (err) {
         if (!cancelled) {
           setLiveError(err instanceof Error ? err.message : 'Failed to load match details.');
@@ -217,11 +305,15 @@ export function useMatchCentre() {
       }
     }
 
-    void fetchLiveMatchDetails();
+    void fetchAndSubscribe();
     return () => {
       cancelled = true;
+      if (wsClientRef.current) {
+        wsClientRef.current.disconnect();
+        wsClientRef.current = null;
+      }
     };
-  }, [dataMode, backendAvailable, selectedMatch]);
+  }, [dataMode, backendAvailable, selectedMatchId]);
 
   // Score preview predictions only in Preview Mode
   const scoreCompletedPreviewPredictions = useCallback((updatedBalls: BallEvent[], matchId: string) => {
@@ -510,8 +602,23 @@ export function useMatchCentre() {
             ...prev,
             [selectedMatch.id]: mergeBallsBySeq(prev[selectedMatch.id] ?? [], [res.ball]),
           }));
-          setLastUpdatedSeq(res.ball.seq);
-          return { ok: true, message: `Published delivery #${res.ball.seq}.` };
+          setMatches((prev) =>
+            prev.map((m) => (m.id === res.match.id ? res.match : m))
+          );
+          if (res.ball.seq > lastSeqRef.current) {
+            lastSeqRef.current = res.ball.seq;
+            setLastUpdatedSeq(res.ball.seq);
+            wsClientRef.current?.advanceSeq(res.ball.seq);
+          }
+          return {
+            ok: true,
+            message:
+              res.match.status === 'completed'
+                ? `Published #${res.ball.seq} · ${res.match.resultText ?? 'Match completed'}`
+                : res.match.status === 'innings_break'
+                ? `Published #${res.ball.seq} · Innings break (Target ${res.match.targetScore})`
+                : `Published delivery #${res.ball.seq}.`,
+          };
         } catch (err) {
           handleApiAuthError(err);
           return {
