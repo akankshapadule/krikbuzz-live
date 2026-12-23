@@ -46,12 +46,24 @@ function SourceTag({ source }: { source: LiveCommentaryRecord['source'] }) {
   );
 }
 
-function EntryMetaRow({ entry }: { entry: LiveCommentaryRecord }) {
+function EntryMetaRow({
+  entry,
+  dataMode,
+}: {
+  entry: LiveCommentaryRecord;
+  dataMode: 'live' | 'preview';
+}) {
   const timeLabel = formatTimeLabel(entry.createdAt);
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-500 font-mono">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-        <span>{entry.ballSeq > 0 ? `Ball #${entry.ballSeq}` : 'Demo note'}</span>
+        <span>
+          {entry.ballSeq > 0
+            ? `Ball #${entry.ballSeq}`
+            : dataMode === 'live'
+            ? 'Match note'
+            : 'Demo note'}
+        </span>
         {entry.ballSeq > 0 && (
           <>
             <span aria-hidden="true">·</span>
@@ -175,7 +187,7 @@ export function LiveCommentaryPanel({
             <p className="text-sm text-slate-100 leading-relaxed max-w-prose">
               {latest.commentary}
             </p>
-            <EntryMetaRow entry={latest} />
+            <EntryMetaRow entry={latest} dataMode={dataMode} />
           </article>
 
           {previous.length > 0 && (
@@ -195,7 +207,7 @@ export function LiveCommentaryPanel({
                     <SourceTag source={entry.source} />
                   </div>
                   <p className="text-xs text-slate-200 leading-relaxed">{entry.commentary}</p>
-                  <EntryMetaRow entry={entry} />
+                  <EntryMetaRow entry={entry} dataMode={dataMode} />
                 </article>
               ))}
             </div>

@@ -3,8 +3,10 @@ import { AICommentaryCard } from '../components/ai/AICommentaryCard';
 import { MatchCard } from '../components/match/MatchCard';
 import { MatchStatsPanel } from '../components/match/MatchStatsPanel';
 import { ScoreboardHero } from '../components/ScoreboardHero';
+import type { PendingCommentaryStatus } from '../domain/commentary';
 import type {
   AICommentaryItem,
+  LiveCommentaryRecord,
   MatchComputedState,
   MatchSummary,
   PageRoute,
@@ -18,6 +20,13 @@ interface HomePageProps {
   streamStatus: StreamStatus;
   lastUpdatedSeq: number | null;
   aiCommentary: AICommentaryItem[];
+  dataMode?: 'live' | 'preview';
+  liveCommentary?: LiveCommentaryRecord[];
+  commentaryLoading?: boolean;
+  commentaryError?: string | null;
+  commentaryPendingBallSeq?: number | null;
+  commentaryPendingStatus?: PendingCommentaryStatus;
+  onRetryCommentary?: () => void;
   searchQuery: string;
   onOpenMatch: (matchId: string) => void;
   onNavigate: (route: PageRoute) => void;
@@ -30,6 +39,13 @@ export function HomePage({
   streamStatus,
   lastUpdatedSeq,
   aiCommentary,
+  dataMode = 'preview',
+  liveCommentary = [],
+  commentaryLoading = false,
+  commentaryError = null,
+  commentaryPendingBallSeq = null,
+  commentaryPendingStatus = 'idle',
+  onRetryCommentary,
   searchQuery,
   onOpenMatch,
   onNavigate,
@@ -57,7 +73,9 @@ export function HomePage({
         />
         <div className="flex flex-wrap items-center justify-between gap-3 px-1">
           <p className="text-xs text-slate-400">
-            Demo match data · Live PostgreSQL persistence & WebSockets connect in Phases 2–3
+            {dataMode === 'live'
+              ? `Live match data · Synchronized with PostgreSQL & WebSockets`
+              : 'Preview Mode sample data · Switch to Live Mode for real-time updates'}
           </p>
           <div className="flex items-center gap-3">
             <button
@@ -85,7 +103,18 @@ export function HomePage({
           <MatchStatsPanel match={heroMatch} state={heroState} />
         </div>
         <div className="xl:col-span-4 space-y-6">
-          <AICommentaryCard items={aiCommentary} />
+          <AICommentaryCard
+            items={dataMode === 'live' ? [] : aiCommentary}
+            dataMode={dataMode}
+            matchId={heroMatch.id}
+            matchTitle={heroMatch.title}
+            liveItems={dataMode === 'live' ? liveCommentary : []}
+            loading={commentaryLoading}
+            error={commentaryError}
+            pendingBallSeq={commentaryPendingBallSeq}
+            pendingStatus={commentaryPendingStatus}
+            onRetry={onRetryCommentary}
+          />
 
           {/* Quick community / ask shortcuts */}
           <div className="rounded-2xl bg-[#111827] border border-slate-400/15 p-5 space-y-3">

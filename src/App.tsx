@@ -321,7 +321,14 @@ export default function App() {
                     heroState={homeHeroState}
                     streamStatus={effectiveStreamStatus}
                     lastUpdatedSeq={lastUpdatedSeq}
-                    aiCommentary={PREVIEW_AI_COMMENTARY}
+                    aiCommentary={isLiveMode ? [] : PREVIEW_AI_COMMENTARY}
+                    dataMode={dataMode}
+                    liveCommentary={isLiveMode ? commentary : []}
+                    commentaryLoading={commentaryLoading}
+                    commentaryError={commentaryError}
+                    commentaryPendingBallSeq={commentaryPendingBallSeq}
+                    commentaryPendingStatus={commentaryPendingStatus}
+                    onRetryCommentary={retryLoadCommentary}
                     searchQuery={searchQuery}
                     onOpenMatch={handleOpenMatch}
                     onNavigate={navigate}
