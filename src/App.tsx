@@ -142,6 +142,7 @@ export default function App() {
     liveError,
     switchToPreviewMode,
     retryLiveMode,
+    reconnectLiveStream,
     backendAvailable,
     streamStatus,
     streamDetail,
@@ -209,18 +210,43 @@ export default function App() {
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   }
 
-  const demoMatch = matches.find((m) => m.id === 'demo') ?? PREVIEW_MATCHES[0];
-  const demoMatchState =
-    selectedMatch?.id === 'demo' && matchState
+  const isLiveMode = dataMode === 'live';
+  const demoMatch = isLiveMode
+    ? matches.find((m) => m.id === 'demo') ?? null
+    : matches.find((m) => m.id === 'demo') ?? PREVIEW_MATCHES[0];
+  const demoMatchState = isLiveMode
+    ? selectedMatch?.id === 'demo' && matchState
       ? matchState
-      : computeMatchState(demoMatch, PREVIEW_BALLS.demo);
+      : null
+    : selectedMatch?.id === 'demo' && matchState
+    ? matchState
+    : computeMatchState(demoMatch ?? PREVIEW_MATCHES[0], PREVIEW_BALLS.demo);
+
+  const homeHeroMatch = isLiveMode ? selectedMatch ?? demoMatch ?? matches[0] ?? null : demoMatch;
+  const homeHeroState = isLiveMode
+    ? homeHeroMatch && selectedMatch?.id === homeHeroMatch.id
+      ? matchState
+      : null
+    : demoMatchState;
 
   const inningsOptions = ([1, 2] as const).filter(
     (inn) => Boolean(matchState?.innings[inn])
   ) as Array<1 | 2>;
 
-  const effectiveStreamStatus =
-    previewViewState === 'reconnecting' ? 'reconnecting' : streamStatus;
+  const isSimulatedReconnect = previewViewState === 'reconnecting';
+  const effectiveStreamStatus = isSimulatedReconnect ? 'reconnecting' : streamStatus;
+
+  function handleReconnectRetry() {
+    if (isSimulatedReconnect) {
+      setPreviewViewState('ready');
+      return;
+    }
+    if (isLiveMode) {
+      reconnectLiveStream();
+      return;
+    }
+    setPreviewViewState('ready');
+  }
 
   const isAuthPage = route === 'login' || route === 'signup';
 
@@ -243,6 +269,7 @@ export default function App() {
           notifications={notifications}
           onMarkAllRead={markAllRead}
           streamStatus={effectiveStreamStatus}
+          dataMode={dataMode}
           user={user}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onNavigate={navigate}
@@ -250,14 +277,14 @@ export default function App() {
         />
 
         <main className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 py-5 sm:py-6 pb-24 lg:pb-10 space-y-6">
-          {(effectiveStreamStatus === 'reconnecting' || previewViewState === 'reconnecting') && (
+          {(effectiveStreamStatus === 'reconnecting' || isSimulatedReconnect) && (
             <ReconnectingNotice
               detail={
-                previewViewState === 'reconnecting'
+                isSimulatedReconnect
                   ? 'Simulated reconnect state · Replay buffer preserves sequence order'
                   : streamDetail
               }
-              onRetry={() => setPreviewViewState('ready')}
+              onRetry={handleReconnectRetry}
             />
           )}
 
@@ -286,19 +313,38 @@ export default function App() {
             />
           ) : (
             <>
-              {route === 'home' && (
-                <HomePage
-                  matches={matches}
-                  heroMatch={demoMatch}
-                  heroState={demoMatchState}
-                  streamStatus={effectiveStreamStatus}
-                  lastUpdatedSeq={lastUpdatedSeq}
-                  aiCommentary={PREVIEW_AI_COMMENTARY}
-                  searchQuery={searchQuery}
-                  onOpenMatch={handleOpenMatch}
-                  onNavigate={navigate}
-                />
-              )}
+              {route === 'home' &&
+                (homeHeroMatch && homeHeroState ? (
+                  <HomePage
+                    matches={matches}
+                    heroMatch={homeHeroMatch}
+                    heroState={homeHeroState}
+                    streamStatus={effectiveStreamStatus}
+                    lastUpdatedSeq={lastUpdatedSeq}
+                    aiCommentary={PREVIEW_AI_COMMENTARY}
+                    searchQuery={searchQuery}
+                    onOpenMatch={handleOpenMatch}
+                    onNavigate={navigate}
+                  />
+                ) : isLiveMode && streamStatus === 'error' ? (
+                  <ErrorStatePanel
+                    title="Unable to load live match data"
+                    description={
+                      liveError ??
+                      'Check your connection and retry to synchronize the live match stream.'
+                    }
+                    onRetry={reconnectLiveStream}
+                  />
+                ) : isLiveMode && (streamStatus === 'connecting' || streamStatus === 'replaying') ? (
+                  <LoadingScoreboardSkeleton />
+                ) : (
+                  <EmptyStatePanel
+                    title="No live match data available right now"
+                    description="Live fixtures will appear here once the backend returns active match data."
+                    actionLabel="View matches"
+                    onAction={() => navigate('matches')}
+                  />
+                ))}
 
               {route === 'matches' && (
                 <LiveMatchesPage

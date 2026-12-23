@@ -209,6 +209,8 @@ export function useMatchCentre() {
     }
   }, [selectedMatch, matchState]);
 
+  const [reconnectLiveNonce, setReconnectLiveNonce] = useState(0);
+
   const loadLiveMatches = useCallback(async () => {
     setLiveError(null);
     setStreamStatus('connecting');
@@ -231,6 +233,7 @@ export function useMatchCentre() {
       if (fetchedMatches.length > 0 && !fetchedMatches.some((m) => m.id === selectedMatchId)) {
         setSelectedMatchId(fetchedMatches[0].id);
       }
+      setReconnectLiveNonce((n) => n + 1);
       setStreamStatus('connecting');
       setStreamDetail('REST API connected · Opening live WebSocket stream...');
       return true;
@@ -245,6 +248,18 @@ export function useMatchCentre() {
       return false;
     }
   }, [selectedMatchId]);
+
+  const reconnectLiveStream = useCallback(() => {
+    if (dataMode !== 'live') return;
+    if (!backendAvailable) {
+      void loadLiveMatches();
+      return;
+    }
+    setLiveError(null);
+    setStreamStatus('reconnecting');
+    setStreamDetail('Reconnecting to live ball stream...');
+    setReconnectLiveNonce((n) => n + 1);
+  }, [dataMode, backendAvailable, loadLiveMatches]);
 
   const switchToPreviewMode = useCallback(() => {
     setDataMode('preview');
@@ -676,7 +691,7 @@ export function useMatchCentre() {
         wsClientRef.current = null;
       }
     };
-  }, [dataMode, backendAvailable, selectedMatchId]);
+  }, [dataMode, backendAvailable, selectedMatchId, reconnectLiveNonce]);
 
   // Score preview predictions only in Preview Mode
   const scoreCompletedPreviewPredictions = useCallback((updatedBalls: BallEvent[], matchId: string) => {
@@ -1552,6 +1567,7 @@ export function useMatchCentre() {
     liveError,
     switchToPreviewMode,
     retryLiveMode: loadLiveMatches,
+    reconnectLiveStream,
     backendAvailable,
     streamStatus,
     streamDetail,

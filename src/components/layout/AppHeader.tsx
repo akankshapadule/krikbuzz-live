@@ -1,6 +1,12 @@
 import { useState } from 'react';
 import { Bell, LogOut, Menu, Search, User } from 'lucide-react';
-import type { NotificationItem, PageRoute, StreamStatus, UserProfile } from '../../types/contract';
+import type { DataMode } from '../../hooks/useMatchCentre';
+import type {
+  NotificationItem,
+  PageRoute,
+  StreamStatus,
+  UserProfile,
+} from '../../types/contract';
 
 interface AppHeaderProps {
   pageTitle: string;
@@ -9,6 +15,7 @@ interface AppHeaderProps {
   notifications: NotificationItem[];
   onMarkAllRead: () => void;
   streamStatus: StreamStatus;
+  dataMode?: DataMode;
   user: UserProfile | null;
   onOpenMobileMenu: () => void;
   onNavigate: (route: PageRoute) => void;
@@ -22,6 +29,7 @@ export function AppHeader({
   notifications,
   onMarkAllRead,
   streamStatus,
+  dataMode,
   user,
   onOpenMobileMenu,
   onNavigate,
@@ -31,6 +39,7 @@ export function AppHeader({
   const [profileOpen, setProfileOpen] = useState(false);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const isPreviewMode = dataMode ? dataMode === 'preview' : streamStatus === 'preview';
 
   return (
     <header className="sticky top-0 z-30 h-[56px] lg:h-16 bg-[#0B0F17]/92 backdrop-blur-md border-b border-slate-400/15">
@@ -78,6 +87,12 @@ export function AppHeader({
               <span className="text-[#22C55E]">Live feed</span>
             ) : streamStatus === 'reconnecting' ? (
               <span className="text-amber-300">Reconnecting</span>
+            ) : streamStatus === 'connecting' ? (
+              <span className="text-sky-300">Connecting</span>
+            ) : streamStatus === 'replaying' ? (
+              <span className="text-sky-300">Syncing</span>
+            ) : streamStatus === 'error' ? (
+              <span className="text-red-300">Stream error</span>
             ) : (
               'Demo mode'
             )}
@@ -160,7 +175,10 @@ export function AppHeader({
                   <div className="px-3 py-2 border-b border-slate-400/12">
                     <div className="text-xs font-semibold text-white truncate">{user.name}</div>
                     <div className="text-[11px] text-slate-400 truncate">{user.email}</div>
-                    <div className="text-[11px] text-[#22C55E] mt-0.5 capitalize">{user.role} (demo)</div>
+                    <div className="text-[11px] text-[#22C55E] mt-0.5 capitalize">
+                      {user.role}
+                      {isPreviewMode ? ' (demo)' : ''}
+                    </div>
                   </div>
                   <button
                     type="button"
