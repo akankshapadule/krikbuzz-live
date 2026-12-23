@@ -232,8 +232,11 @@ export const matchService = {
         committed.response.match,
         committed.response.scoreboard
       );
-    } catch {
-      // Never let commentary scheduling affect simulation or HTTP response
+    } catch (schedErr) {
+      console.error(
+        `[commentary] Failed to schedule commentary for ${committed.response.ball.matchId}#${committed.response.ball.seq}:`,
+        schedErr instanceof Error ? schedErr.message : 'Unknown error'
+      );
     }
     return committed.response;
   },
@@ -366,8 +369,11 @@ export const matchService = {
           committed.result.match,
           committed.result.scoreboard
         );
-      } catch {
-        // Never let commentary scheduling affect the automatic simulator tick
+      } catch (schedErr) {
+        console.error(
+          `[commentary] Failed to schedule commentary for ${committed.result.ball.matchId}#${committed.result.ball.seq}:`,
+          schedErr instanceof Error ? schedErr.message : 'Unknown error'
+        );
       }
     } else if (committed.result.action === 'reset') {
       publishCommittedReset(committed.result.match, committed.result.scoreboard);

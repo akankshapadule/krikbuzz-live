@@ -177,6 +177,7 @@ export default function App() {
     commentaryLoading,
     commentaryError,
     commentaryPendingBallSeq,
+    commentaryPendingStatus,
     retryLoadCommentary,
     askHistory,
     askMatchQuestion,
@@ -369,6 +370,7 @@ export default function App() {
                           items={commentary}
                           loading={commentaryLoading}
                           pendingBallSeq={commentaryPendingBallSeq}
+                          pendingStatus={commentaryPendingStatus}
                           error={commentaryError}
                           dataMode={dataMode}
                           onRetry={retryLoadCommentary}

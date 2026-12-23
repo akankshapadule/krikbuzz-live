@@ -15,6 +15,7 @@ import {
   buildDeterministicCommentary,
   clearCommentaryInFlightForTest,
   commentaryService,
+  getSafeCommentaryConfigInfo,
   hasUnsupportedCommentaryClaim,
   setCommentaryClientOverride,
   type CommentaryClientLike,
@@ -24,7 +25,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { matchService } from '../src/services/matchService.ts';
 import { LiveCommentaryPanel } from '../../src/components/ai/LiveCommentaryPanel.tsx';
 import {
+  COMMENTARY_DELAYED_AFTER_MS,
   computePendingCommentaryBallSeq,
+  computePendingCommentaryState,
   mergeCommentaryBySeq,
   reconcileCommentarySnapshot,
 } from '../../src/domain/commentary.ts';
@@ -750,8 +753,15 @@ describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guar
     });
     expect(staleInsert).toEqual({ record: null, inserted: false, skippedStale: true });
     const insertSql = String(querySpy.mock.calls[2][0]);
-    expect(insertSql).toContain('WHERE EXISTS');
     expect(insertSql).toContain('FROM balls b');
+    expect(insertSql).toContain('b.match_id = $1');
+    expect(insertSql).toContain('b.seq = $2');
+    expect(insertSql).toContain('b.innings = $3');
+    expect(insertSql).toContain('b.over_number = $4');
+    expect(insertSql).toContain('$5::varchar(200)');
+    expect(insertSql).toContain('$6::text');
+    expect(insertSql).toContain('$7::varchar(16)');
+    expect(insertSql).not.toMatch(/SELECT\s+\$1,/);
   });
 
   it('discards stale in-flight commentary when match resets while Gemini is running', async () => {
@@ -1008,5 +1018,154 @@ describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guar
     expect(html).toContain('Over 19.1 · AUS 181/9');
     expect(html).toContain('Generating commentary for ball #123');
     expect(html).toContain('Showing latest completed entry (#122)');
+  });
+
+  it('retries transient Gemini 503 errors once and persists+broadcasts AI commentary on success', async () => {
+    let calls = 0;
+    const createSpy = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error('503 temporarily unavailable'), { status: 503 });
+      }
+      return {
+        output_text: '```json\n{"commentary":"FOUR! R. Sharma punches P. Cummins away for four, IND 18/1."}\n```',
+      };
+    });
+    setCommentaryClientOverride({ interactions: { create: createSpy } });
+
+    const ball = makeBall({ seq: 16, id: 'ball-16', runsOffBat: 4, totalRuns: 4, isBoundaryFour: true });
+    vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockResolvedValue(ball);
+    vi.spyOn(ballRepository, 'updateCommentary').mockResolvedValue();
+    vi.spyOn(commentaryRepository, 'insertIfAbsent').mockImplementation(async (input) => ({
+      record: {
+        id: 'comm-16',
+        matchId: input.matchId,
+        ballSeq: input.ballSeq,
+        innings: input.innings,
+        overNumber: input.overNumber,
+        contextLabel: input.contextLabel,
+        commentary: input.commentary,
+        source: input.source,
+        createdAt: '2026-12-23T16:00:01.000Z',
+      },
+      inserted: true,
+    }));
+    const published: LiveCommentaryRecord[] = [];
+    setDeliveryPublisher({
+      publishBall: () => {},
+      publishCommentary: (c) => published.push(c),
+    });
+
+    const result = await commentaryService.generateForBall(ball, makeMatch(), makeScoreboard());
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(result.inserted).toBe(true);
+    expect(result.source).toBe('ai');
+    expect(published).toHaveLength(1);
+    expect(published[0].ballSeq).toBe(16);
+    expect(published[0].source).toBe('ai');
+  });
+
+  it('does not retry non-transient 403 errors and immediately persists labeled fallback commentary', async () => {
+    const createSpy = vi.fn(async () => {
+      throw Object.assign(new Error('403 permission denied'), { status: 403 });
+    });
+    setCommentaryClientOverride({ interactions: { create: createSpy } });
+
+    const ball = makeBall({ seq: 17, id: 'ball-17', runsOffBat: 1, totalRuns: 1 });
+    vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockResolvedValue(ball);
+    vi.spyOn(ballRepository, 'updateCommentary').mockResolvedValue();
+    vi.spyOn(commentaryRepository, 'insertIfAbsent').mockImplementation(async (input) => ({
+      record: {
+        id: 'comm-17',
+        matchId: input.matchId,
+        ballSeq: input.ballSeq,
+        innings: input.innings,
+        overNumber: input.overNumber,
+        contextLabel: input.contextLabel,
+        commentary: input.commentary,
+        source: input.source,
+        createdAt: '2026-12-23T16:00:02.000Z',
+      },
+      inserted: true,
+    }));
+
+    const result = await commentaryService.generateForBall(ball, makeMatch(), makeScoreboard());
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(result.source).toBe('fallback');
+    expect(result.record?.ballSeq).toBe(17);
+  });
+
+  it('transitions pending status from generating to delayed and clears when matching commentary arrives, without exposing secrets in config info', () => {
+    const safeInfo = getSafeCommentaryConfigInfo();
+    expect(Object.keys(safeInfo)).not.toContain('apiKey');
+    expect(Object.keys(safeInfo)).not.toContain('geminiApiKey');
+    expect(safeInfo).toMatchObject({
+      model: env.geminiCommentaryModel,
+      timeoutMs: env.geminiCommentaryTimeoutMs,
+      matchId: env.geminiCommentaryMatchId,
+    });
+
+    const ballTime = '2026-12-23T16:00:00.000Z';
+    const ball16 = makeBall({ seq: 16, id: 'ball-16', timestamp: ballTime });
+    const baseMs = new Date(ballTime).getTime();
+
+    expect(
+      computePendingCommentaryState({
+        dataMode: 'live',
+        matchId: 'demo',
+        activeBalls: [ball16],
+        commentary: [],
+        nowMs: baseMs + 5_000,
+      })
+    ).toEqual({ ballSeq: 16, status: 'generating' });
+
+    expect(
+      computePendingCommentaryState({
+        dataMode: 'live',
+        matchId: 'demo',
+        activeBalls: [ball16],
+        commentary: [],
+        nowMs: baseMs + COMMENTARY_DELAYED_AFTER_MS + 1_000,
+      })
+    ).toEqual({ ballSeq: 16, status: 'delayed' });
+
+    expect(
+      computePendingCommentaryState({
+        dataMode: 'live',
+        matchId: 'demo',
+        activeBalls: [ball16],
+        commentary: [
+          {
+            id: 'comm-16',
+            matchId: 'demo',
+            ballSeq: 16,
+            innings: 1,
+            overNumber: 1,
+            contextLabel: 'Over 1.6 · IND 18/1',
+            commentary: '1 run taken off P. Cummins.',
+            source: 'fallback',
+            createdAt: '2026-12-23T16:00:05.000Z',
+          },
+        ],
+        nowMs: baseMs + COMMENTARY_DELAYED_AFTER_MS + 1_000,
+      })
+    ).toEqual({ ballSeq: null, status: 'idle' });
+
+    const delayedHtml = renderToStaticMarkup(
+      createElement(LiveCommentaryPanel, {
+        items: [],
+        loading: false,
+        pendingBallSeq: 16,
+        pendingStatus: 'delayed',
+        error: null,
+        dataMode: 'live',
+        onRetry: () => {},
+      })
+    );
+    expect(delayedHtml).toContain('Commentary for ball #16 is delayed.');
+    expect(delayedHtml).toContain('Retry');
+    expect(delayedHtml).not.toContain('animate-pulse');
   });
 });

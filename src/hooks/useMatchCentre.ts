@@ -9,8 +9,9 @@ import {
   type AskHistoryMap,
 } from '../domain/askHistory';
 import {
+  COMMENTARY_DELAYED_AFTER_MS,
   COMMENTARY_LIMIT,
-  computePendingCommentaryBallSeq,
+  computePendingCommentaryState,
   mergeCommentaryBySeq,
   reconcileCommentarySnapshot,
 } from '../domain/commentary';
@@ -122,6 +123,7 @@ export function useMatchCentre() {
   >(() => buildPreviewCommentaryMap());
   const [commentaryLoading, setCommentaryLoading] = useState<boolean>(false);
   const [commentaryError, setCommentaryError] = useState<string | null>(null);
+  const [commentaryClockTick, setCommentaryClockTick] = useState<number>(0);
   const [askHistoryByKey, setAskHistoryByKey] = useState<AskHistoryMap>(() =>
     loadAskHistoryFromSession()
   );
@@ -529,11 +531,47 @@ export function useMatchCentre() {
           },
           onCommentary: (incomingCommentary) => {
             if (cancelled || incomingCommentary.matchId !== matchId) return;
-            // Reject stale commentary from before a match reset (e.g. seq 262 while match is at seq 122).
+            // If commentary arrives momentarily ahead of its ball during a WS gap, trigger a
+            // non-blocking ball+commentary catch-up instead of dropping it silently forever.
             if (
               incomingCommentary.ballSeq > 0 &&
               incomingCommentary.ballSeq > lastSeqRef.current
             ) {
+              const gapFrom = lastSeqRef.current;
+              void apiClient
+                .getBalls(matchId, gapFrom, { signal: abortController.signal })
+                .then((catchup) => {
+                  if (cancelled || catchup.balls.length === 0) return;
+                  const maxBallSeq = catchup.balls[catchup.balls.length - 1].seq;
+                  if (maxBallSeq > lastSeqRef.current) {
+                    lastSeqRef.current = maxBallSeq;
+                    setLastUpdatedSeq(maxBallSeq);
+                    storage.setLastSeq(matchId, maxBallSeq);
+                    socket.advanceSeq(maxBallSeq);
+                  }
+                  setBallsByMatch((prev) => ({
+                    ...prev,
+                    [matchId]: mergeBallsBySeq(prev[matchId] ?? [], catchup.balls),
+                  }));
+                  if (incomingCommentary.ballSeq <= lastSeqRef.current) {
+                    const ceiling = lastSeqRef.current;
+                    setCommentaryByMatch((prev) => ({
+                      ...prev,
+                      [matchId]: mergeCommentaryBySeq(prev[matchId] ?? [], [incomingCommentary], {
+                        matchId,
+                        maxBallSeq: ceiling,
+                        enforceMaxSeq: true,
+                      }),
+                    }));
+                    if (incomingCommentary.ballSeq > lastCommentarySeqRef.current) {
+                      lastCommentarySeqRef.current = incomingCommentary.ballSeq;
+                    }
+                    setCommentaryError(null);
+                  }
+                })
+                .catch((err) => {
+                  if (cancelled || isAbortError(err)) return;
+                });
               return;
             }
             const ceiling = lastSeqRef.current;
@@ -1428,16 +1466,86 @@ export function useMatchCentre() {
     });
   }, [commentaryByMatch, selectedMatch, dataMode, activeBalls]);
 
-  const commentaryPendingBallSeq = useMemo(
-    () =>
-      computePendingCommentaryBallSeq({
-        dataMode,
-        matchId: selectedMatch?.id,
-        activeBalls,
-        commentary: activeCommentary,
-      }),
-    [dataMode, selectedMatch, activeBalls, activeCommentary]
-  );
+  const commentaryPendingState = useMemo(() => {
+    void commentaryClockTick;
+    return computePendingCommentaryState({
+      dataMode,
+      matchId: selectedMatch?.id,
+      activeBalls,
+      commentary: activeCommentary,
+      nowMs: Date.now(),
+    });
+  }, [dataMode, selectedMatch, activeBalls, activeCommentary, commentaryClockTick]);
+
+  const commentaryPendingBallSeq = commentaryPendingState.ballSeq;
+  const commentaryPendingStatus = commentaryPendingState.status;
+
+  // Bounded pending-state timeout + REST reconciliation so missed WebSocket events recover
+  // automatically and slow/failed generations transition cleanly to "delayed" instead of hanging.
+  useEffect(() => {
+    if (dataMode !== 'live' || !backendAvailable || !selectedMatch || commentaryPendingBallSeq === null) {
+      return;
+    }
+
+    const targetMatchId = selectedMatch.id;
+    const latestBall = activeBalls[activeBalls.length - 1];
+    const ballTimeMs = latestBall ? new Date(latestBall.timestamp).getTime() : Date.now();
+    const safeBallTimeMs = Number.isFinite(ballTimeMs) && ballTimeMs > 0 ? ballTimeMs : Date.now();
+
+    const timers: number[] = [];
+    const controller = new AbortController();
+
+    const syncLatestCommentary = () => {
+      void apiClient
+        .getCommentary(targetMatchId, { limit: COMMENTARY_LIMIT, signal: controller.signal })
+        .then((res) => {
+          if (controller.signal.aborted || activeMatchIdRef.current !== targetMatchId) return;
+          const ceiling = lastSeqRef.current;
+          setCommentaryByMatch((prev) => {
+            const reconciled = reconcileCommentarySnapshot({
+              existing: prev[targetMatchId] ?? [],
+              incoming: res.commentary,
+              matchId: targetMatchId,
+              serverLastSeq: res.lastSeq,
+              currentLastSeq: lastCommentarySeqRef.current,
+              maxBallSeq: ceiling,
+            });
+            lastCommentarySeqRef.current = reconciled.lastSeq;
+            return {
+              ...prev,
+              [targetMatchId]: reconciled.entries,
+            };
+          });
+          setCommentaryError(null);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || isAbortError(err)) return;
+        });
+    };
+
+    const elapsed = Math.max(0, Date.now() - safeBallTimeMs);
+    if (elapsed < 8_000) {
+      timers.push(window.setTimeout(syncLatestCommentary, 8_000 - elapsed));
+    }
+    if (elapsed < 20_000) {
+      timers.push(window.setTimeout(syncLatestCommentary, 20_000 - elapsed));
+    }
+    if (commentaryPendingStatus === 'generating') {
+      const remainingToDelayed = Math.max(250, safeBallTimeMs + COMMENTARY_DELAYED_AFTER_MS - Date.now() + 50);
+      timers.push(
+        window.setTimeout(() => {
+          setCommentaryClockTick((n) => n + 1);
+        }, remainingToDelayed)
+      );
+    }
+
+    return () => {
+      controller.abort();
+      for (const timer of timers) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [dataMode, backendAvailable, selectedMatch, commentaryPendingBallSeq, commentaryPendingStatus, activeBalls]);
 
   return {
     dataMode,
@@ -1480,6 +1588,7 @@ export function useMatchCentre() {
     commentaryLoading,
     commentaryError,
     commentaryPendingBallSeq,
+    commentaryPendingStatus,
     retryLoadCommentary,
     askHistory: activeAskHistory,
     askMatchQuestion,

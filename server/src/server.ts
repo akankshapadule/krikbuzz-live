@@ -10,6 +10,7 @@ import { env } from './config/env.ts';
 import { setDeliveryPublisher } from './realtime/broadcaster.ts';
 import { attachMatchWebSocketHub } from './realtime/wsHub.ts';
 import { getAutoSimulator } from './services/autoSimulator.ts';
+import { getSafeCommentaryConfigInfo } from './services/commentaryService.ts';
 import { getSafeModerationConfigInfo } from './services/moderationService.ts';
 
 const app = createApp();
@@ -32,6 +33,7 @@ server.listen(env.port, HOST, () => {
   const dbInfo = getSafeDatabaseTargetInfo();
   console.log('[db] Target config:', JSON.stringify(dbInfo));
   console.log('[moderation] Config:', JSON.stringify(getSafeModerationConfigInfo()));
+  console.log('[commentary] Config:', JSON.stringify(getSafeCommentaryConfigInfo()));
   if (!isDatabaseConfigured()) {
     console.warn(
       '[server] DATABASE_URL is not set. /api/health will succeed, while database endpoints require PostgreSQL.'

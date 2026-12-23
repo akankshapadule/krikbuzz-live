@@ -1,12 +1,13 @@
 import { useMemo } from 'react';
-import { AlertCircle, Radio, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
-import { mergeCommentaryBySeq } from '../../domain/commentary';
+import { AlertCircle, Clock, Radio, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import { mergeCommentaryBySeq, type PendingCommentaryStatus } from '../../domain/commentary';
 import type { LiveCommentaryRecord } from '../../types/contract';
 
 interface LiveCommentaryPanelProps {
   items: LiveCommentaryRecord[];
   loading: boolean;
   pendingBallSeq: number | null;
+  pendingStatus?: PendingCommentaryStatus;
   error: string | null;
   dataMode: 'live' | 'preview';
   onRetry?: () => void;
@@ -67,6 +68,7 @@ export function LiveCommentaryPanel({
   items,
   loading,
   pendingBallSeq,
+  pendingStatus = 'generating',
   error,
   dataMode,
   onRetry,
@@ -101,16 +103,38 @@ export function LiveCommentaryPanel({
         <div
           role="status"
           aria-live="polite"
-          className="flex items-center gap-2 rounded-lg bg-[#0B0F17] border border-slate-400/15 px-3 py-2 text-xs text-slate-300"
+          className={`flex items-center justify-between gap-2 rounded-lg bg-[#0B0F17] border px-3 py-2 text-xs ${
+            pendingStatus === 'delayed'
+              ? 'border-amber-400/25 text-amber-200'
+              : 'border-slate-400/15 text-slate-300'
+          }`}
         >
-          <span
-            className="w-2 h-2 rounded-full bg-[#22C55E] animate-pulse shrink-0"
-            aria-hidden="true"
-          />
-          <span>
-            Generating commentary for ball #{pendingBallSeq}…
-            {latest ? ` Showing latest completed entry (#${latest.ballSeq}).` : ''}
-          </span>
+          <div className="flex items-center gap-2 min-w-0">
+            {pendingStatus === 'delayed' ? (
+              <Clock className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+            ) : (
+              <span
+                className="w-2 h-2 rounded-full bg-[#22C55E] animate-pulse shrink-0"
+                aria-hidden="true"
+              />
+            )}
+            <span>
+              {pendingStatus === 'delayed'
+                ? `Commentary for ball #${pendingBallSeq} is delayed.`
+                : `Generating commentary for ball #${pendingBallSeq}…`}
+              {latest ? ` Showing latest completed entry (#${latest.ballSeq}).` : ''}
+            </span>
+          </div>
+          {pendingStatus === 'delayed' && onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="inline-flex items-center gap-1 text-amber-100 hover:text-white shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          )}
         </div>
       )}
 

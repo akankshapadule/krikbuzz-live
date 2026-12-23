@@ -108,15 +108,20 @@ export const commentaryRepository = {
       `INSERT INTO ai_commentary (
          match_id, ball_seq, innings, over_number, context_label, commentary, source
        )
-       SELECT $1, $2, $3, $4, $5, $6, $7
-       WHERE EXISTS (
-         SELECT 1
-         FROM balls b
-         WHERE b.match_id = $1
-           AND b.seq = $2
-           AND b.innings = $3
-           AND b.over_number = $4
-       )
+       SELECT
+         b.match_id,
+         b.seq,
+         b.innings,
+         b.over_number,
+         $5::varchar(200),
+         $6::text,
+         $7::varchar(16)
+       FROM balls b
+       WHERE b.match_id = $1
+         AND b.seq = $2
+         AND b.innings = $3
+         AND b.over_number = $4
+       LIMIT 1
        ON CONFLICT (match_id, ball_seq) DO UPDATE
          SET innings = EXCLUDED.innings,
              over_number = EXCLUDED.over_number,

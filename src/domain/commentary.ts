@@ -101,18 +101,35 @@ export function reconcileCommentarySnapshot(params: {
   };
 }
 
-export function computePendingCommentaryBallSeq(params: {
+export const COMMENTARY_DELAYED_AFTER_MS = 25_000;
+
+export type PendingCommentaryStatus = 'idle' | 'generating' | 'delayed';
+
+export interface PendingCommentaryState {
+  ballSeq: number | null;
+  status: PendingCommentaryStatus;
+}
+
+export function computePendingCommentaryState(params: {
   dataMode: 'live' | 'preview';
   matchId: string | null | undefined;
   activeBalls: BallEvent[];
   commentary: LiveCommentaryRecord[];
-}): number | null {
-  const { dataMode, matchId, activeBalls, commentary } = params;
-  if (dataMode !== 'live' || !matchId || matchId !== 'demo') return null;
-  if (activeBalls.length === 0) return null;
+  nowMs?: number;
+}): PendingCommentaryState {
+  const { dataMode, matchId, activeBalls, commentary, nowMs = Date.now() } = params;
+  if (dataMode !== 'live' || !matchId || matchId !== 'demo') {
+    return { ballSeq: null, status: 'idle' };
+  }
+  if (activeBalls.length === 0) {
+    return { ballSeq: null, status: 'idle' };
+  }
 
-  const latestBallSeq = activeBalls[activeBalls.length - 1].seq;
-  if (!Number.isFinite(latestBallSeq) || latestBallSeq <= 0) return null;
+  const latestBall = activeBalls[activeBalls.length - 1];
+  const latestBallSeq = latestBall.seq;
+  if (!Number.isFinite(latestBallSeq) || latestBallSeq <= 0) {
+    return { ballSeq: null, status: 'idle' };
+  }
 
   const latestValidCommentarySeq = commentary.reduce((max, entry) => {
     if (entry.matchId !== matchId) return max;
@@ -120,5 +137,23 @@ export function computePendingCommentaryBallSeq(params: {
     return Math.max(max, entry.ballSeq);
   }, 0);
 
-  return latestBallSeq > latestValidCommentarySeq ? latestBallSeq : null;
+  if (latestValidCommentarySeq >= latestBallSeq) {
+    return { ballSeq: null, status: 'idle' };
+  }
+
+  const ballTimeMs = toTimestampMs(latestBall.timestamp);
+  const ageMs = ballTimeMs > 0 ? Math.max(0, nowMs - ballTimeMs) : 0;
+  return {
+    ballSeq: latestBallSeq,
+    status: ageMs >= COMMENTARY_DELAYED_AFTER_MS ? 'delayed' : 'generating',
+  };
+}
+
+export function computePendingCommentaryBallSeq(params: {
+  dataMode: 'live' | 'preview';
+  matchId: string | null | undefined;
+  activeBalls: BallEvent[];
+  commentary: LiveCommentaryRecord[];
+}): number | null {
+  return computePendingCommentaryState(params).ballSeq;
 }

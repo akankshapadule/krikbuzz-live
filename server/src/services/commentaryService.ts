@@ -87,6 +87,8 @@ const COMMENTARY_RESPONSE_SCHEMA = {
 
 const MIN_COMMENTARY_LENGTH = 10;
 const MAX_COMMENTARY_LENGTH = 300;
+const GEMINI_COMMENTARY_MAX_ATTEMPTS = 2;
+const TRANSIENT_RETRY_DELAY_MS = 250;
 
 let customClientForTest: CommentaryClientLike | null = null;
 const inFlightKeys = new Set<string>();
@@ -102,6 +104,104 @@ export function clearCommentaryInFlightForTest(): void {
 export function shouldGenerateCommentaryForMatch(matchId: string): boolean {
   const configured = env.geminiCommentaryMatchId.trim();
   return Boolean(matchId && configured && matchId === configured);
+}
+
+export function getSafeCommentaryConfigInfo() {
+  return {
+    configured: isGeminiConfigured(env.geminiApiKey),
+    model: env.geminiCommentaryModel,
+    timeoutMs: env.geminiCommentaryTimeoutMs,
+    matchId: env.geminiCommentaryMatchId,
+    maxAttempts: GEMINI_COMMENTARY_MAX_ATTEMPTS,
+  };
+}
+
+function sanitizeLogReason(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220);
+}
+
+function extractSafeErrorInfo(err: unknown): {
+  errorCode?: string;
+  statusCode?: number;
+  reason: string;
+} {
+  if (!err || typeof err !== 'object') {
+    return { reason: sanitizeLogReason(String(err ?? 'Unknown error')) };
+  }
+  const code =
+    'code' in err && typeof err.code === 'string' && err.code.trim()
+      ? err.code.trim()
+      : undefined;
+  const status =
+    'status' in err && typeof err.status === 'number' && Number.isFinite(err.status)
+      ? err.status
+      : undefined;
+  const name = 'name' in err && typeof err.name === 'string' ? err.name : '';
+  const message = 'message' in err && typeof err.message === 'string' ? err.message : name || 'Unknown error';
+  return {
+    ...(code ? { errorCode: code } : {}),
+    ...(status !== undefined ? { statusCode: status } : {}),
+    reason: sanitizeLogReason(message),
+  };
+}
+
+function logCommentaryEvent(
+  level: 'log' | 'warn' | 'error',
+  payload: {
+    matchId: string;
+    ballSeq: number;
+    status: string;
+    durationMs?: number;
+    source?: LiveCommentarySource;
+    model?: string;
+    attempt?: number;
+    maxAttempts?: number;
+    errorCode?: string;
+    statusCode?: number;
+    reason?: string;
+  }
+): void {
+  const line = `[commentary] ${JSON.stringify(payload)}`;
+  if (level === 'error') {
+    console.error(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
+  }
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  if (err instanceof CommentaryTimeoutError) return false;
+  if (!err || typeof err !== 'object') return false;
+  const status = 'status' in err && typeof err.status === 'number' ? err.status : undefined;
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const code = 'code' in err && typeof err.code === 'string' ? err.code : '';
+  if (code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAI_AGAIN' || code === 'ECONNABORTED') {
+    return true;
+  }
+  const msg = 'message' in err && typeof err.message === 'string' ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('overloaded') ||
+    msg.includes('temporarily unavailable') ||
+    msg.includes('rate limit')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
 }
 
 class CommentaryTimeoutError extends Error {
@@ -284,14 +384,17 @@ function collectAllowedNumbers(
  * Lightweight factual safety check to catch obvious hallucinations or
  * outcome contradictions before persisting AI-generated commentary.
  */
-export function hasUnsupportedCommentaryClaim(
+export function validateCommentaryClaim(
   text: string,
   ball: BallEvent,
   scoreboard: ScoreboardSnapshot
-): boolean {
+): { valid: true } | { valid: false; reason: string } {
   const trimmed = text.trim();
-  if (trimmed.length < MIN_COMMENTARY_LENGTH || trimmed.length > MAX_COMMENTARY_LENGTH) {
-    return true;
+  if (trimmed.length < MIN_COMMENTARY_LENGTH) {
+    return { valid: false, reason: 'too_short' };
+  }
+  if (trimmed.length > MAX_COMMENTARY_LENGTH) {
+    return { valid: false, reason: 'too_long' };
   }
 
   const lower = trimmed.toLowerCase();
@@ -304,7 +407,7 @@ export function hasUnsupportedCommentaryClaim(
       lower
     );
   if (!ball.isWicket && mentionsWicketClaim) {
-    return true;
+    return { valid: false, reason: 'unexpected_wicket_claim' };
   }
   if (
     ball.isWicket &&
@@ -312,40 +415,40 @@ export function hasUnsupportedCommentaryClaim(
       lower
     )
   ) {
-    return true;
+    return { valid: false, reason: 'missing_wicket_mention' };
   }
 
   // Boundary consistency
   if (!isSix && /\b(for\s+(?:a\s+)?six|sixer|maximum|clears?\s+the\s+(?:rope|boundary))\b/i.test(lower)) {
-    return true;
+    return { valid: false, reason: 'unexpected_six_claim' };
   }
   if (
     !isFour &&
     !isSix &&
     /\b(for\s+(?:a\s+)?four|hits?\s+(?:a\s+)?four|smashes?\s+(?:a\s+)?four|boundary)\b/i.test(lower)
   ) {
-    return true;
+    return { valid: false, reason: 'unexpected_four_claim' };
   }
   if (isSix && !/\b(six|6|maximum)\b/i.test(lower)) {
-    return true;
+    return { valid: false, reason: 'missing_six_mention' };
   }
   if (isFour && !/\b(four|4|boundary)\b/i.test(lower)) {
-    return true;
+    return { valid: false, reason: 'missing_four_mention' };
   }
 
   // Extras consistency
   const extraType = ball.extraType ?? null;
   if (extraType === 'wide' && !/\bwide\b/i.test(lower)) {
-    return true;
+    return { valid: false, reason: 'missing_wide_mention' };
   }
   if (extraType === 'noball' && !/\bno[\s-]*ball\b/i.test(lower)) {
-    return true;
+    return { valid: false, reason: 'missing_noball_mention' };
   }
   if (extraType === 'bye' && !/\bbyes?\b/i.test(lower)) {
-    return true;
+    return { valid: false, reason: 'missing_bye_mention' };
   }
   if (extraType === 'legbye' && !/\bleg[\s-]*byes?\b/i.test(lower)) {
-    return true;
+    return { valid: false, reason: 'missing_legbye_mention' };
   }
 
   // Dot-ball consistency
@@ -355,7 +458,7 @@ export function hasUnsupportedCommentaryClaim(
     !extraType &&
     /\b(single|double|triple|four|six|boundary|maximum)\b/i.test(lower)
   ) {
-    return true;
+    return { valid: false, reason: 'dot_ball_contradiction' };
   }
 
   // Reject ungrounded standalone numbers (ignoring decimal composite tokens already allowed)
@@ -369,17 +472,32 @@ export function hasUnsupportedCommentaryClaim(
     if (Number.isFinite(asNum) && allowedNumbers.has(String(Math.trunc(asNum))) && token.includes('.')) {
       continue;
     }
-    return true;
+    return { valid: false, reason: `ungrounded_number:${token}` };
   }
 
-  return false;
+  return { valid: true };
+}
+
+export function hasUnsupportedCommentaryClaim(
+  text: string,
+  ball: BallEvent,
+  scoreboard: ScoreboardSnapshot
+): boolean {
+  return !validateCommentaryClaim(text, ball, scoreboard).valid;
+}
+
+function stripJsonCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1].trim() : trimmed;
 }
 
 function parseCommentaryJson(rawText: string | undefined): string {
   if (!rawText || !rawText.trim()) {
     throw new Error('Commentary model returned empty output.');
   }
-  const parsed = JSON.parse(rawText.trim()) as { commentary?: unknown };
+  const cleaned = stripJsonCodeFence(rawText);
+  const parsed = JSON.parse(cleaned) as { commentary?: unknown };
   if (typeof parsed.commentary !== 'string' || !parsed.commentary.trim()) {
     throw new Error('Commentary response missing non-empty "commentary" string.');
   }
@@ -460,8 +578,14 @@ export const commentaryService = {
     match: MatchSummary,
     scoreboard: ScoreboardSnapshot
   ): Promise<GenerateCommentaryResult> {
+    const startedAt = Date.now();
     const dedupeKey = `${ball.matchId}:${ball.seq}`;
     if (inFlightKeys.has(dedupeKey)) {
+      logCommentaryEvent('log', {
+        matchId: ball.matchId,
+        ballSeq: ball.seq,
+        status: 'skipped_in_flight',
+      });
       return { record: null, inserted: false, skippedDuplicate: true };
     }
 
@@ -469,6 +593,13 @@ export const commentaryService = {
     try {
       const existing = await commentaryRepository.findByMatchAndSeq(ball.matchId, ball.seq);
       if (existing) {
+        logCommentaryEvent('log', {
+          matchId: ball.matchId,
+          ballSeq: ball.seq,
+          status: 'skipped_duplicate',
+          source: existing.source,
+          durationMs: Date.now() - startedAt,
+        });
         return {
           record: existing,
           inserted: false,
@@ -483,6 +614,7 @@ export const commentaryService = {
 
       let commentaryText = fallbackText;
       let source: LiveCommentarySource = 'fallback';
+      let fallbackReason: string | undefined;
 
       const client: CommentaryClientLike | null =
         customClientForTest ??
@@ -490,28 +622,79 @@ export const commentaryService = {
           ? (getGeminiClient(env.geminiApiKey, env.geminiCommentaryTimeoutMs) as unknown as CommentaryClientLike)
           : null);
 
-      if (client) {
-        try {
-          const candidate = await generateWithGemini(
-            client,
-            context,
-            env.geminiCommentaryModel,
-            env.geminiCommentaryTimeoutMs
-          );
-          if (hasUnsupportedCommentaryClaim(candidate, ball, scoreboard)) {
-            console.warn(
-              `[commentary] Rejected ungrounded AI output for ${ball.matchId}#${ball.seq}; using deterministic fallback.`
-            );
-          } else {
+      if (!client) {
+        fallbackReason = 'gemini_not_configured';
+      } else {
+        const model = env.geminiCommentaryModel;
+        const timeoutMs = env.geminiCommentaryTimeoutMs;
+        for (let attempt = 1; attempt <= GEMINI_COMMENTARY_MAX_ATTEMPTS; attempt += 1) {
+          const attemptStart = Date.now();
+          try {
+            const candidate = await generateWithGemini(client, context, model, timeoutMs);
+            const validation = validateCommentaryClaim(candidate, ball, scoreboard);
+            if (!validation.valid) {
+              fallbackReason = `rejected:${validation.reason}`;
+              logCommentaryEvent('warn', {
+                matchId: ball.matchId,
+                ballSeq: ball.seq,
+                status: 'gemini_rejected',
+                model,
+                attempt,
+                maxAttempts: GEMINI_COMMENTARY_MAX_ATTEMPTS,
+                durationMs: Date.now() - attemptStart,
+                reason: validation.reason,
+              });
+              break;
+            }
             commentaryText = candidate;
             source = 'ai';
+            logCommentaryEvent('log', {
+              matchId: ball.matchId,
+              ballSeq: ball.seq,
+              status: 'gemini_success',
+              source: 'ai',
+              model,
+              attempt,
+              durationMs: Date.now() - attemptStart,
+            });
+            break;
+          } catch (err) {
+            const info = extractSafeErrorInfo(err);
+            const canRetry =
+              attempt < GEMINI_COMMENTARY_MAX_ATTEMPTS &&
+              isTransientGeminiError(err) &&
+              Date.now() - startedAt < timeoutMs;
+
+            fallbackReason = info.reason;
+            logCommentaryEvent('warn', {
+              matchId: ball.matchId,
+              ballSeq: ball.seq,
+              status: canRetry ? 'gemini_retry' : 'gemini_failed',
+              model,
+              attempt,
+              maxAttempts: GEMINI_COMMENTARY_MAX_ATTEMPTS,
+              durationMs: Date.now() - attemptStart,
+              ...info,
+            });
+
+            if (canRetry) {
+              await sleep(TRANSIENT_RETRY_DELAY_MS * attempt);
+              continue;
+            }
+            break;
           }
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : 'Unknown error';
-          console.warn(
-            `[commentary] Gemini generation failed for ${ball.matchId}#${ball.seq} (${reason}); using deterministic fallback.`
-          );
         }
+      }
+
+      if (source === 'fallback') {
+        logCommentaryEvent('warn', {
+          matchId: ball.matchId,
+          ballSeq: ball.seq,
+          status: 'fallback_used',
+          source: 'fallback',
+          reason: fallbackReason ?? 'fallback',
+          durationMs: Date.now() - startedAt,
+        });
       }
 
       // Verify the delivery still exists in PostgreSQL with the same identity after async generation
@@ -523,9 +706,14 @@ export const commentaryService = {
         currentBall.innings !== ball.innings ||
         currentBall.over !== ball.over
       ) {
-        console.warn(
-          `[commentary] Discarding stale commentary for ${ball.matchId}#${ball.seq}; ball no longer matches active match.`
-        );
+        logCommentaryEvent('warn', {
+          matchId: ball.matchId,
+          ballSeq: ball.seq,
+          status: 'skipped_stale',
+          source,
+          durationMs: Date.now() - startedAt,
+          reason: !currentBall ? 'ball_missing' : 'ball_identity_changed',
+        });
         return {
           record: null,
           inserted: false,
@@ -545,6 +733,14 @@ export const commentaryService = {
       });
 
       if (!persisted.record) {
+        logCommentaryEvent('warn', {
+          matchId: ball.matchId,
+          ballSeq: ball.seq,
+          status: 'skipped_stale',
+          source,
+          durationMs: Date.now() - startedAt,
+          reason: 'insert_found_no_active_ball',
+        });
         return {
           record: null,
           inserted: false,
@@ -565,13 +761,31 @@ export const commentaryService = {
             );
           }
         } catch (syncErr) {
-          console.warn(
-            `[commentary] Non-fatal balls table commentary sync failed for ${ball.matchId}#${ball.seq}:`,
-            syncErr instanceof Error ? syncErr.message : 'Unknown error'
-          );
+          const info = extractSafeErrorInfo(syncErr);
+          logCommentaryEvent('warn', {
+            matchId: ball.matchId,
+            ballSeq: ball.seq,
+            status: 'balls_sync_failed',
+            ...info,
+          });
         }
 
         publishCommentary(persisted.record);
+        logCommentaryEvent('log', {
+          matchId: ball.matchId,
+          ballSeq: ball.seq,
+          status: 'persisted_and_broadcast',
+          source: persisted.record.source,
+          durationMs: Date.now() - startedAt,
+        });
+      } else {
+        logCommentaryEvent('log', {
+          matchId: ball.matchId,
+          ballSeq: ball.seq,
+          status: 'skipped_duplicate_on_insert',
+          source: persisted.record.source,
+          durationMs: Date.now() - startedAt,
+        });
       }
 
       return {
@@ -580,6 +794,16 @@ export const commentaryService = {
         skippedDuplicate: !persisted.inserted,
         source: persisted.record.source,
       };
+    } catch (err) {
+      const info = extractSafeErrorInfo(err);
+      logCommentaryEvent('error', {
+        matchId: ball.matchId,
+        ballSeq: ball.seq,
+        status: 'persist_failed',
+        durationMs: Date.now() - startedAt,
+        ...info,
+      });
+      throw err;
     } finally {
       inFlightKeys.delete(dedupeKey);
     }
@@ -598,11 +822,21 @@ export const commentaryService = {
       return;
     }
 
+    logCommentaryEvent('log', {
+      matchId: ball.matchId,
+      ballSeq: ball.seq,
+      status: 'scheduled',
+      model: env.geminiCommentaryModel,
+    });
+
     void this.generateForBall(ball, match, scoreboard).catch((err) => {
-      console.error(
-        `[commentary] Background generation failed for ${ball.matchId}#${ball.seq}:`,
-        err instanceof Error ? err.message : 'Unknown error'
-      );
+      const info = extractSafeErrorInfo(err);
+      logCommentaryEvent('error', {
+        matchId: ball.matchId,
+        ballSeq: ball.seq,
+        status: 'background_failed',
+        ...info,
+      });
     });
   },
 };
