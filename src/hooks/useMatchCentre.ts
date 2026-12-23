@@ -1,4 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  appendAskHistoryItem,
+  clearAskHistoryForMatch,
+  createAskHistoryItem,
+  getAskHistoryForMatch,
+  type AskHistoryMap,
+} from '../domain/askHistory';
 import { computeMatchState, mergeBallsBySeq, scorePredictionBucket } from '../domain/cricket';
 import { ApiError, apiClient, isAbortError, isTimeoutError } from '../services/apiClient';
 import { MatchStreamClient } from '../services/matchSocket';
@@ -80,6 +87,7 @@ export function useMatchCentre() {
   const [chatModeration, setChatModeration] = useState<ChatModerationInfo | null>(null);
   const [chatTimestamps, setChatTimestamps] = useState<number[]>([]);
   const [chatQuotaTick, setChatQuotaTick] = useState<number>(0);
+  const [askHistoryByKey, setAskHistoryByKey] = useState<AskHistoryMap>({});
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
@@ -973,15 +981,42 @@ export function useMatchCentre() {
           source: 'preview',
         };
       }
-      if (dataMode === 'live') {
-        return apiClient.askMatch(selectedMatch.id, { question }, { signal: options.signal });
+      const trimmed = question.trim();
+      const targetMatchId = selectedMatch.id;
+      const targetMode = dataMode;
+
+      const response: AskMatchResponse =
+        targetMode === 'live'
+          ? await apiClient.askMatch(targetMatchId, { question: trimmed }, { signal: options.signal })
+          : {
+              ...buildPreviewGroundedAnswer(selectedMatch, activeBalls, trimmed),
+              source: 'preview',
+            };
+
+      if (options.signal?.aborted) {
+        throw new ApiError('Request cancelled', 0, 'REQUEST_ABORTED');
       }
-      return {
-        ...buildPreviewGroundedAnswer(selectedMatch, activeBalls, question),
-        source: 'preview',
-      };
+
+      const item = createAskHistoryItem({
+        matchId: targetMatchId,
+        dataMode: targetMode,
+        question: trimmed,
+        response,
+      });
+      setAskHistoryByKey((prev) => appendAskHistoryItem(prev, item));
+      return response;
     },
     [selectedMatch, activeBalls, dataMode]
+  );
+
+  const clearAskHistory = useCallback(
+    (matchId?: string, mode?: DataMode) => {
+      const targetMatchId = matchId ?? selectedMatch?.id;
+      const targetMode = mode ?? dataMode;
+      if (!targetMatchId) return;
+      setAskHistoryByKey((prev) => clearAskHistoryForMatch(prev, targetMode, targetMatchId));
+    },
+    [selectedMatch, dataMode]
   );
 
   const simulateDelivery = useCallback(
@@ -1150,6 +1185,12 @@ export function useMatchCentre() {
     [chatMessages, selectedMatch]
   );
 
+  const activeAskHistory = useMemo(
+    () =>
+      selectedMatch ? getAskHistoryForMatch(askHistoryByKey, dataMode, selectedMatch.id) : [],
+    [askHistoryByKey, dataMode, selectedMatch]
+  );
+
   return {
     dataMode,
     liveError,
@@ -1187,7 +1228,9 @@ export function useMatchCentre() {
     reconcileChat,
     loadOlderChat,
     retryLoadChat,
+    askHistory: activeAskHistory,
     askMatchQuestion,
+    clearAskHistory,
     simulateDelivery,
   };
 }

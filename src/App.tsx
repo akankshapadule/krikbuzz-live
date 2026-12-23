@@ -173,7 +173,9 @@ export default function App() {
     reconcileChat,
     loadOlderChat,
     retryLoadChat,
+    askHistory,
     askMatchQuestion,
+    clearAskHistory,
     simulateDelivery,
   } = useMatchCentre();
 
@@ -539,7 +541,9 @@ export default function App() {
                   teams={selectedMatch.teams}
                   dataMode={dataMode}
                   backendAvailable={backendAvailable}
+                  history={askHistory}
                   onAskQuestion={askMatchQuestion}
+                  onClearHistory={() => clearAskHistory(selectedMatch.id, dataMode)}
                 />
               )}
 

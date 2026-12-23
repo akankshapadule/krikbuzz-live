@@ -174,6 +174,15 @@ export interface AskMatchResponse {
   generatedAt?: string;
 }
 
+export interface AskMatchQAItem {
+  id: string;
+  matchId: string;
+  dataMode: 'live' | 'preview';
+  question: string;
+  response: AskMatchResponse;
+  askedAt: string;
+}
+
 export interface ScoreboardSnapshot {
   matchId: string;
   status: MatchStatus;

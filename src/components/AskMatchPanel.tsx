@@ -10,7 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { isAbortError, isTimeoutError } from '../services/apiClient';
-import type { AskMatchResponse, TeamInfo } from '../types/contract';
+import type { AskMatchQAItem, AskMatchResponse, TeamInfo } from '../types/contract';
 
 export const MAX_ASK_QUESTION_LENGTH = 300;
 
@@ -20,16 +20,19 @@ interface AskMatchPanelProps {
   teams?: [TeamInfo, TeamInfo];
   dataMode?: 'live' | 'preview';
   backendAvailable: boolean;
+  history: AskMatchQAItem[];
   onAskQuestion: (
     question: string,
     options?: { signal?: AbortSignal }
   ) => Promise<AskMatchResponse>;
+  onClearHistory: () => void;
 }
 
-interface QAItem {
-  id: string;
-  question: string;
-  response: AskMatchResponse;
+function formatAskedTime(isoTimestamp?: string): string | null {
+  if (!isoTimestamp) return null;
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 export function AskMatchPanel({
@@ -38,13 +41,14 @@ export function AskMatchPanel({
   teams,
   dataMode = 'live',
   backendAvailable,
+  history,
   onAskQuestion,
+  onClearHistory,
 }: AskMatchPanelProps) {
   const [question, setQuestion] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
-  const [history, setHistory] = useState<QAItem[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
@@ -73,7 +77,6 @@ export function AskMatchPanel({
   useEffect(() => {
     abortRef.current?.abort();
     abortRef.current = null;
-    setHistory([]);
     setError(null);
     setLastFailedQuestion(null);
     setPendingQuestion(null);
@@ -101,16 +104,8 @@ export function AskMatchPanel({
     setLastFailedQuestion(null);
 
     try {
-      const response = await onAskQuestion(trimmed, { signal: controller.signal });
+      await onAskQuestion(trimmed, { signal: controller.signal });
       if (!isMountedRef.current || controller.signal.aborted) return;
-      setHistory((prev) => [
-        {
-          id: `qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          question: trimmed,
-          response,
-        },
-        ...prev,
-      ]);
       setQuestion('');
     } catch (err) {
       if (!isMountedRef.current || isAbortError(err)) return;
@@ -175,7 +170,7 @@ export function AskMatchPanel({
           <button
             type="button"
             onClick={() => {
-              setHistory([]);
+              onClearHistory();
               setError(null);
               setLastFailedQuestion(null);
             }}
@@ -307,33 +302,47 @@ export function AskMatchPanel({
         </div>
       ) : (
         <div className="space-y-4">
-          {history.map((item) => (
-            <article
-              key={item.id}
-              className="rounded-2xl bg-[#111827] border border-slate-400/15 p-5 sm:p-6 space-y-3"
-            >
-              <h2 className="text-sm font-medium text-slate-300">{item.question}</h2>
-              <p className="text-[15px] leading-relaxed text-white max-w-prose">
-                {item.response.answer}
-              </p>
+          {history.map((item) => {
+            const timestamp = item.response.generatedAt ?? item.askedAt;
+            const timeLabel = formatAskedTime(timestamp);
+            return (
+              <article
+                key={item.id}
+                className="rounded-2xl bg-[#111827] border border-slate-400/15 p-5 sm:p-6 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <h2 className="text-sm font-medium text-slate-300">{item.question}</h2>
+                  {timeLabel && (
+                    <time
+                      dateTime={timestamp}
+                      className="text-[11px] font-mono text-slate-500 tabular-nums shrink-0 pt-0.5"
+                    >
+                      {timeLabel}
+                    </time>
+                  )}
+                </div>
+                <p className="text-[15px] leading-relaxed text-white max-w-prose">
+                  {item.response.answer}
+                </p>
 
-              <div className="pt-3 border-t border-slate-400/12 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
-                <span
-                  className={`inline-flex items-center gap-1.5 font-medium ${
-                    item.response.grounded ? 'text-[#22C55E]' : 'text-amber-300'
-                  }`}
-                >
-                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>{getSourceLabel(item.response)}</span>
-                </span>
-                {item.response.citations?.map((cit, idx) => (
-                  <span key={`${cit.label}-${idx}`} className="font-mono text-slate-400 tabular-nums">
-                    {cit.label}: <span className="text-slate-200">{cit.value}</span>
+                <div className="pt-3 border-t border-slate-400/12 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+                  <span
+                    className={`inline-flex items-center gap-1.5 font-medium ${
+                      item.response.grounded ? 'text-[#22C55E]' : 'text-amber-300'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{getSourceLabel(item.response)}</span>
                   </span>
-                ))}
-              </div>
-            </article>
-          ))}
+                  {item.response.citations?.map((cit, idx) => (
+                    <span key={`${cit.label}-${idx}`} className="font-mono text-slate-400 tabular-nums">
+                      {cit.label}: <span className="text-slate-200">{cit.value}</span>
+                    </span>
+                  ))}
+                </div>
+              </article>
+            );
+          })}
         </div>
       )}
     </div>
