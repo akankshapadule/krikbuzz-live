@@ -157,6 +157,7 @@ export interface SendChatResponse {
   message: ChatMessage;
   rateLimit?: ChatRateLimitInfo;
   moderation?: ChatModerationInfo;
+  deduplicated?: boolean;
 }
 
 export interface AskMatchCitation {

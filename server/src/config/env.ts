@@ -20,6 +20,7 @@ const EnvSchema = z.object({
   AUTO_SIMULATE_LOOP_ON_COMPLETE: z.string().trim().optional(),
   GEMINI_API_KEY: z.string().trim().optional().default(''),
   GEMINI_MODERATION_MODEL: z.string().trim().min(1).default('gemini-helium'),
+  GEMINI_MODERATION_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30000).default(10000),
 });
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
@@ -47,6 +48,7 @@ export interface AppConfig {
   autoSimulateLoopOnComplete: boolean;
   geminiApiKey: string;
   geminiModerationModel: string;
+  geminiModerationTimeoutMs: number;
   isProduction: boolean;
 }
 
@@ -109,6 +111,7 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     autoSimulateLoopOnComplete,
     geminiApiKey: raw.GEMINI_API_KEY,
     geminiModerationModel: raw.GEMINI_MODERATION_MODEL,
+    geminiModerationTimeoutMs: raw.GEMINI_MODERATION_TIMEOUT_MS,
     isProduction,
   };
 }

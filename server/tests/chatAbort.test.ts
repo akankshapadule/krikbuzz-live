@@ -208,4 +208,38 @@ describe('apiClient AbortController, timeout, and error handling', () => {
     expect(res.message).toEqual(saved);
     expect(res.moderation?.aiEnabled).toBe(true);
   });
+
+  it('forwards optional clientMessageId in body and Idempotency-Key header', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      mockJsonResponse({
+        message: {
+          id: 'chat-idem-1',
+          matchId: 'demo',
+          userId: 'fan-1',
+          userName: 'Aarav',
+          userRole: 'fan',
+          text: 'Six!',
+          moderationStatus: 'approved',
+          createdAt: '2026-12-22T23:30:00.000Z',
+        },
+        deduplicated: true,
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await apiClient.sendChat(
+      'demo',
+      { text: 'Six!', clientMessageId: 'idem-client-12345' },
+      'jwt-token'
+    );
+
+    expect(res.deduplicated).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(JSON.parse(String(init?.body))).toEqual({
+      text: 'Six!',
+      clientMessageId: 'idem-client-12345',
+    });
+    expect((init?.headers as Record<string, string>)['Idempotency-Key']).toBe('idem-client-12345');
+  });
 });

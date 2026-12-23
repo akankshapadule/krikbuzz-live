@@ -18,6 +18,7 @@ declare global {
         name: string;
         role: 'fan' | 'admin';
       };
+      authDurationMs?: number;
     }
   }
 }

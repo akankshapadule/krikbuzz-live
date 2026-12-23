@@ -25,6 +25,7 @@ import {
   InMemoryRollingWindowStore,
   setChatRateLimitStoreOverride,
 } from '../src/services/chatRateLimiter.ts';
+import { clearChatServiceCachesForTest } from '../src/services/chatService.ts';
 import {
   getModerationInfo,
   moderateChatMessage,
@@ -84,6 +85,7 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    clearChatServiceCachesForTest();
     rateLimitStore = new InMemoryRollingWindowStore();
     setChatRateLimitStoreOverride(rateLimitStore);
     setModerationClientOverride({
@@ -158,7 +160,7 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
     // Exact 500 chars succeeds
     const exact500 = 'x'.repeat(500);
     const createSpy = vi
-      .spyOn(chatRepository, 'createWithClient')
+      .spyOn(chatRepository, 'create')
       .mockResolvedValueOnce(makeChatMsg({ text: exact500 }));
     const ok500 = await request(app)
       .post('/api/matches/demo/chat')
@@ -169,17 +171,11 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
     expect(ok500.body.message.text).toHaveLength(500);
   });
 
-  it('derives userId strictly from verified JWT, ignores spoofed body userId, and broadcasts only after commit', async () => {
+  it('derives userId strictly from verified JWT, ignores spoofed body userId, and broadcasts only after atomic DB insert', async () => {
     vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
     const events: string[] = [];
 
-    vi.spyOn(dbModule, 'withTransaction').mockImplementationOnce(async (fn) => {
-      events.push('tx_begin');
-      const res = await fn({} as unknown as PoolClient);
-      events.push('tx_commit');
-      return res;
-    });
-    const createSpy = vi.spyOn(chatRepository, 'createWithClient').mockImplementationOnce(async (_c, input) => {
+    const createSpy = vi.spyOn(chatRepository, 'create').mockImplementationOnce(async (input) => {
       events.push('db_insert');
       return makeChatMsg({ userId: input.userId, text: input.text });
     });
@@ -198,17 +194,16 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
 
     expect(res.status).toBe(201);
     expect(createSpy).toHaveBeenCalledWith(
-      expect.anything(),
       expect.objectContaining({ userId: 'real-fan-uuid', matchId: 'demo', text: 'Great batting!' })
     );
-    expect(events).toEqual(['tx_begin', 'db_insert', 'tx_commit', 'ws_broadcast']);
+    expect(events).toEqual(['db_insert', 'ws_broadcast']);
     expect(publishedChats).toHaveLength(1);
     expect(res.body.rateLimit.remaining).toBe(4);
   });
 
   it('does NOT broadcast when database commit fails', async () => {
     vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
-    vi.spyOn(chatRepository, 'createWithClient').mockRejectedValueOnce(new Error('DB write failed'));
+    vi.spyOn(chatRepository, 'create').mockRejectedValueOnce(new Error('DB write failed'));
 
     const res = await request(app)
       .post('/api/matches/demo/chat')
@@ -273,7 +268,7 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
   it('enforces rolling 5 messages per 10 seconds limit (HTTP 429), blocks multi-tab bursts, and resets after window', async () => {
     vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
     let seq = 0;
-    vi.spyOn(chatRepository, 'createWithClient').mockImplementation(async (_c, input) => {
+    vi.spyOn(chatRepository, 'create').mockImplementation(async (input) => {
       seq += 1;
       return makeChatMsg({ id: `msg-${seq}`, text: input.text, userId: input.userId });
     });
@@ -338,8 +333,8 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
   it('runs Gemini AI moderation when configured: allows cricket talk, blocks abuse (422), and fails closed (503) on outage', async () => {
     vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
     const createSpy = vi
-      .spyOn(chatRepository, 'createWithClient')
-      .mockImplementation(async (_c, input) => makeChatMsg({ text: input.text }));
+      .spyOn(chatRepository, 'create')
+      .mockImplementation(async (input) => makeChatMsg({ text: input.text }));
 
     const mockAi: ModerationClientLike = {
       interactions: {
@@ -498,5 +493,127 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS chat_rate_limits');
     expect(sql).toContain('idx_chat_messages_match_approved_created_id');
     expect(sql.toUpperCase()).not.toMatch(/\b(DROP TABLE|TRUNCATE|DELETE FROM)\b/);
+  });
+
+  it('uses thinking_level minimal and per-request timeout/no-retry options for Gemini moderation, and fails closed on timeout', async () => {
+    let capturedParams: Record<string, unknown> | undefined;
+    let capturedOptions: Record<string, unknown> | undefined;
+    const fastClient: ModerationClientLike = {
+      interactions: {
+        create: vi.fn(async (params, options) => {
+          capturedParams = params;
+          capturedOptions = options;
+          return { output_text: JSON.stringify({ allowed: true, category: 'safe' }) };
+        }),
+      },
+    };
+
+    const ok = await moderateChatMessage('What a cover drive!', {
+      client: fastClient,
+      timeoutMs: 1200,
+    });
+    expect(ok.allowed).toBe(true);
+    expect(ok.provider).toBe('gemini');
+    expect(typeof ok.durationMs).toBe('number');
+    expect(capturedParams?.generation_config).toEqual({ thinking_level: 'minimal' });
+    expect(capturedOptions).toEqual({ timeout_ms: 1200, retries: { strategy: 'none' } });
+
+    const slowClient: ModerationClientLike = {
+      interactions: {
+        create: vi.fn(
+          () =>
+            new Promise<{ output_text?: string }>((resolve) => {
+              setTimeout(
+                () => resolve({ output_text: JSON.stringify({ allowed: true, category: 'safe' }) }),
+                250
+              );
+            })
+        ),
+      },
+    };
+
+    await expect(
+      moderateChatMessage('Delayed message', { client: slowClient, timeoutMs: 30 })
+    ).rejects.toMatchObject({ statusCode: 503, code: 'MODERATION_UNAVAILABLE' });
+  });
+
+  it('deduplicates retried and concurrent in-flight chat sends with clientMessageId / Idempotency-Key without double insert, broadcast, moderation, or rate-limit burn', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    const modCreate = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+      return { output_text: JSON.stringify({ allowed: true, category: 'safe' }) };
+    });
+    setModerationClientOverride({ interactions: { create: modCreate } });
+
+    const createSpy = vi
+      .spyOn(chatRepository, 'create')
+      .mockImplementation(async (input) => makeChatMsg({ id: 'idem-msg-1', text: input.text }));
+
+    const token = makeToken('idem-fan');
+    const clientMessageId = 'idem-key-12345678';
+
+    // Concurrent in-flight requests coalesce into one execution
+    const [r1, r2] = await Promise.all([
+      request(app)
+        .post('/api/matches/demo/chat')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ text: 'Boom! Huge six!', clientMessageId }),
+      request(app)
+        .post('/api/matches/demo/chat')
+        .set('Authorization', `Bearer ${token}`)
+        .set('Idempotency-Key', clientMessageId)
+        .send({ text: 'Boom! Huge six!' }),
+    ]);
+
+    expect([r1.status, r2.status].sort()).toEqual([200, 201]);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(modCreate).toHaveBeenCalledTimes(1);
+    expect(publishedChats).toHaveLength(1);
+    expect(r1.body.message.id).toBe('idem-msg-1');
+    expect(r2.body.message.id).toBe('idem-msg-1');
+
+    // Subsequent retry after commit returns cached result immediately
+    const r3 = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Boom! Huge six!', clientMessageId });
+    expect(r3.status).toBe(200);
+    expect(r3.body.deduplicated).toBe(true);
+    expect(r3.headers['x-idempotent-replay']).toBe('true');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(modCreate).toHaveBeenCalledTimes(1);
+    expect(publishedChats).toHaveLength(1);
+  });
+
+  it('emits safe structured [chat:timing] logs without leaking message content, email, password, JWT, or API key', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    vi.spyOn(chatRepository, 'create').mockResolvedValueOnce(
+      makeChatMsg({ text: 'SUPER_SECRET_CHAT_TEXT_987' })
+    );
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+
+    const token = makeToken('timing-fan');
+    const res = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'SUPER_SECRET_CHAT_TEXT_987' });
+
+    expect(res.status).toBe(201);
+    const timingCalls = infoSpy.mock.calls.filter((c) => c[0] === '[chat:timing]');
+    expect(timingCalls.length).toBeGreaterThanOrEqual(2);
+
+    const combined = JSON.stringify(timingCalls);
+    expect(combined).toContain('request_received');
+    expect(combined).toContain('complete');
+    expect(combined).toContain('authMs');
+    expect(combined).toContain('validateMatchMs');
+    expect(combined).toContain('rateLimitMs');
+    expect(combined).toContain('moderationMs');
+    expect(combined).toContain('dbInsertMs');
+    expect(combined).toContain('wsBroadcastMs');
+    expect(combined).toContain('totalMs');
+    expect(combined).not.toContain('SUPER_SECRET_CHAT_TEXT_987');
+    expect(combined).not.toContain('timing-fan@example.com');
+    expect(combined).not.toContain(token);
   });
 });

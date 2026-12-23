@@ -244,16 +244,21 @@ export const apiClient = {
 
   sendChat(
     matchId: string,
-    body: { text: string },
+    body: { text: string; clientMessageId?: string },
     token: string,
     options: { signal?: AbortSignal } = {}
   ): Promise<SendChatResponse> {
+    const headers: Record<string, string> = {};
+    if (body.clientMessageId) {
+      headers['Idempotency-Key'] = body.clientMessageId;
+    }
     return requestJson<SendChatResponse>(
       `/api/matches/${encodeURIComponent(matchId)}/chat`,
       {
         method: 'POST',
         body: JSON.stringify(body),
         token,
+        headers,
         timeoutMs: 25_000,
         signal: options.signal,
       }

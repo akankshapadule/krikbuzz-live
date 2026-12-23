@@ -11,6 +11,13 @@ const ChatSchema = z.object({
     .trim()
     .min(1, 'Message cannot be empty.')
     .max(MAX_CHAT_MESSAGE_LENGTH, `Keep messages under ${MAX_CHAT_MESSAGE_LENGTH} characters.`),
+  clientMessageId: z
+    .string()
+    .trim()
+    .min(8, 'clientMessageId must be at least 8 characters.')
+    .max(64, 'clientMessageId must be at most 64 characters.')
+    .regex(/^[a-zA-Z0-9_-]+$/, 'clientMessageId contains invalid characters.')
+    .optional(),
 });
 
 const ChatHistoryQuerySchema = z.object({

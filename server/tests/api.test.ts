@@ -376,7 +376,7 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
 
       const fanToken = makeToken('fan');
       vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
-      vi.mocked(chatRepository.createWithClient).mockResolvedValue({
+      vi.mocked(chatRepository.create).mockResolvedValue({
         id: 'chat-1',
         matchId: 'demo',
         userId: 'fan-uuid',

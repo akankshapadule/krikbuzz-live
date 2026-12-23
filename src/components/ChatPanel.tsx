@@ -9,6 +9,15 @@ import type {
 
 export const MAX_CHAT_LENGTH = 500;
 
+type DeliveryState = 'idle' | 'pending' | 'confirmed' | 'unconfirmed_timeout' | 'failed';
+
+function createClientMessageId(): string {
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 interface ChatPanelProps {
   matchId?: string;
   messages: ChatMessage[];
@@ -23,8 +32,17 @@ interface ChatPanelProps {
   moderationInfo?: ChatModerationInfo | null;
   onOpenAuth: () => void;
   onSendMessage: (
-    text: string
-  ) => Promise<{ ok: boolean; status?: number; code?: string; message?: string }>;
+    text: string,
+    options?: { clientMessageId?: string }
+  ) => Promise<{
+    ok: boolean;
+    status?: number;
+    code?: string;
+    message?: string;
+    reconciled?: boolean;
+    deduplicated?: boolean;
+  }>;
+  onReconcileChat?: (matchId?: string) => Promise<ChatMessage[]>;
   onLoadOlder?: () => Promise<void>;
   onRetry?: () => Promise<void>;
   compact?: boolean;
@@ -52,12 +70,14 @@ export function ChatPanel({
   moderationInfo = null,
   onOpenAuth,
   onSendMessage,
+  onReconcileChat,
   onLoadOlder,
   onRetry,
   compact = false,
 }: ChatPanelProps) {
   const [text, setText] = useState('');
-  const [sending, setSending] = useState(false);
+  const [deliveryState, setDeliveryState] = useState<DeliveryState>('idle');
+  const [checkingStatus, setCheckingStatus] = useState(false);
   const [sendError, setSendError] = useState<{
     status?: number;
     code?: string;
@@ -67,13 +87,19 @@ export function ChatPanel({
 
   const sendingRef = useRef(false);
   const isMountedRef = useRef(true);
-  const timedOutPendingRef = useRef<{ text: string; startedAt: number } | null>(null);
+  const pendingDraftRef = useRef<{ text: string; clientMessageId: string } | null>(null);
+  const timedOutPendingRef = useRef<{
+    text: string;
+    startedAt: number;
+    clientMessageId: string;
+  } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevLengthRef = useRef(messages.length);
   const prevLastIdRef = useRef<string | null>(messages[messages.length - 1]?.id ?? null);
   const forceScrollNextRef = useRef(false);
 
+  const sending = deliveryState === 'pending';
   const isReconnecting = dataMode === 'live' && streamStatus === 'reconnecting';
 
   useEffect(() => {
@@ -85,11 +111,12 @@ export function ChatPanel({
 
   useEffect(() => {
     setSendError(null);
+    setDeliveryState('idle');
+    pendingDraftRef.current = null;
     timedOutPendingRef.current = null;
   }, [matchId, dataMode]);
 
-  // If a send request timed out client-side but the server committed and broadcast the message
-  // over WebSocket, clear the stale timeout banner immediately so successful sends never look failed.
+  // Auto-confirm a timed-out send as soon as the committed message arrives over WebSocket or reconciliation.
   useEffect(() => {
     const pending = timedOutPendingRef.current;
     if (!pending || !user) return;
@@ -97,14 +124,27 @@ export function ChatPanel({
       (m) =>
         m.userId === user.id &&
         m.text.trim() === pending.text &&
-        new Date(m.createdAt).getTime() >= pending.startedAt - 10_000
+        new Date(m.createdAt).getTime() >= pending.startedAt - 15_000
     );
     if (confirmed) {
       timedOutPendingRef.current = null;
+      pendingDraftRef.current = null;
       setSendError(null);
+      setDeliveryState('confirmed');
       setText((current) => (current.trim() === pending.text ? '' : current));
     }
   }, [messages, user]);
+
+  // Briefly clear confirmed indicator once user continues
+  useEffect(() => {
+    if (deliveryState !== 'confirmed') return;
+    const timer = globalThis.setTimeout(() => {
+      if (isMountedRef.current) {
+        setDeliveryState((prev) => (prev === 'confirmed' ? 'idle' : prev));
+      }
+    }, 2500);
+    return () => globalThis.clearTimeout(timer);
+  }, [deliveryState]);
 
   function updateNearBottom() {
     const el = scrollRef.current;
@@ -149,6 +189,40 @@ export function ChatPanel({
     prevLastIdRef.current = newLastId;
   }, [messages]);
 
+  async function handleCheckDeliveryStatus() {
+    const pending = timedOutPendingRef.current;
+    if (!pending || !user || !onReconcileChat || checkingStatus) return;
+    setCheckingStatus(true);
+    try {
+      const latest = await onReconcileChat(matchId);
+      if (!isMountedRef.current) return;
+      const delivered = latest.some(
+        (m) =>
+          m.userId === user.id &&
+          m.text.trim() === pending.text &&
+          new Date(m.createdAt).getTime() >= pending.startedAt - 15_000
+      );
+      if (delivered) {
+        timedOutPendingRef.current = null;
+        pendingDraftRef.current = null;
+        setSendError(null);
+        setDeliveryState('confirmed');
+        setText((current) => (current.trim() === pending.text ? '' : current));
+      } else {
+        setSendError({
+          status: 408,
+          code: 'REQUEST_TIMEOUT',
+          message:
+            'Not visible in chat history yet. You can safely retry with the same message ID — it will not post twice.',
+        });
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setCheckingStatus(false);
+      }
+    }
+  }
+
   async function submitCurrentMessage() {
     if (sendingRef.current) return;
     if (!user) {
@@ -157,10 +231,12 @@ export function ChatPanel({
     }
     const trimmed = text.trim();
     if (!trimmed) {
+      setDeliveryState('failed');
       setSendError({ status: 400, message: 'Message cannot be empty.' });
       return;
     }
     if (trimmed.length > MAX_CHAT_LENGTH) {
+      setDeliveryState('failed');
       setSendError({
         status: 400,
         message: `Keep messages under ${MAX_CHAT_LENGTH} characters.`,
@@ -168,26 +244,50 @@ export function ChatPanel({
       return;
     }
 
+    // Reuse the exact same clientMessageId if retrying the same draft after a timeout or transient failure
+    const clientMessageId =
+      pendingDraftRef.current && pendingDraftRef.current.text === trimmed
+        ? pendingDraftRef.current.clientMessageId
+        : createClientMessageId();
+    pendingDraftRef.current = { text: trimmed, clientMessageId };
+
     sendingRef.current = true;
-    setSending(true);
+    setDeliveryState('pending');
     setSendError(null);
     timedOutPendingRef.current = null;
     forceScrollNextRef.current = true;
     const startedAt = Date.now();
     try {
-      const res = await onSendMessage(trimmed);
+      const res = await onSendMessage(trimmed, { clientMessageId });
       if (!isMountedRef.current) return;
       if (res.ok) {
         timedOutPendingRef.current = null;
+        pendingDraftRef.current = null;
+        setSendError(null);
+        setDeliveryState('confirmed');
         setText('');
       } else if (res.code === 'REQUEST_ABORTED') {
         // Intentional request cancellation should never surface a red error banner
         forceScrollNextRef.current = false;
+        setDeliveryState('idle');
+      } else if (res.code === 'REQUEST_TIMEOUT') {
+        forceScrollNextRef.current = false;
+        timedOutPendingRef.current = { text: trimmed, startedAt, clientMessageId };
+        setDeliveryState('unconfirmed_timeout');
+        setSendError({
+          status: 408,
+          code: 'REQUEST_TIMEOUT',
+          message:
+            res.message ??
+            'Delivery could not be confirmed yet. Check status before retrying so you do not send a duplicate.',
+        });
       } else {
         forceScrollNextRef.current = false;
-        if (res.code === 'REQUEST_TIMEOUT') {
-          timedOutPendingRef.current = { text: trimmed, startedAt };
+        // Rejected (422), rate-limited (429), or validation error (400) should get a fresh key on revised send
+        if (res.status === 422 || res.status === 429 || res.status === 400) {
+          pendingDraftRef.current = null;
         }
+        setDeliveryState('failed');
         setSendError({
           status: res.status,
           code: res.code,
@@ -196,9 +296,6 @@ export function ChatPanel({
       }
     } finally {
       sendingRef.current = false;
-      if (isMountedRef.current) {
-        setSending(false);
-      }
     }
   }
 
@@ -369,20 +466,46 @@ export function ChatPanel({
 
       {/* Composer */}
       <div className="p-4 border-t border-slate-400/15 bg-[#0E1522] space-y-2.5">
-        {sendError && sendError.code !== 'REQUEST_ABORTED' && (
+        {deliveryState === 'unconfirmed_timeout' && sendError && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-start justify-between gap-2 text-xs rounded-lg px-3 py-2.5 border text-amber-200 bg-amber-500/10 border-amber-400/25"
+          >
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" aria-hidden="true" />
+              <span>{sendError.message}</span>
+            </div>
+            {onReconcileChat && (
+              <button
+                type="button"
+                onClick={() => void handleCheckDeliveryStatus()}
+                disabled={checkingStatus}
+                className="inline-flex items-center gap-1.5 min-h-[30px] px-2.5 rounded-md text-[11px] font-semibold text-amber-100 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 transition-colors disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                {checkingStatus ? (
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                )}
+                <span>{checkingStatus ? 'Checking…' : 'Check status'}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {deliveryState === 'failed' && sendError && sendError.code !== 'REQUEST_ABORTED' && (
           <div
             role="alert"
             className={`flex items-start gap-2 text-xs rounded-lg px-3 py-2 border ${
-              sendError.status === 429 || sendError.code === 'REQUEST_TIMEOUT'
+              sendError.status === 429
                 ? 'text-amber-200 bg-amber-500/10 border-amber-400/25'
                 : 'text-red-300 bg-red-500/10 border-red-400/25'
             }`}
           >
             <ShieldAlert
               className={`w-4 h-4 shrink-0 mt-0.5 ${
-                sendError.status === 429 || sendError.code === 'REQUEST_TIMEOUT'
-                  ? 'text-amber-400'
-                  : 'text-red-400'
+                sendError.status === 429 ? 'text-amber-400' : 'text-red-400'
               }`}
               aria-hidden="true"
             />
@@ -409,20 +532,27 @@ export function ChatPanel({
                 id={compact ? 'chat-input-compact' : 'chat-input-full'}
                 rows={compact ? 1 : 2}
                 value={text}
+                disabled={sending}
                 onChange={(e) => {
-                  setText(e.target.value);
+                  const nextVal = e.target.value;
+                  setText(nextVal);
+                  if (pendingDraftRef.current && nextVal.trim() !== pendingDraftRef.current.text) {
+                    pendingDraftRef.current = null;
+                    timedOutPendingRef.current = null;
+                  }
                   if (sendError && sendError.status !== 429) {
                     setSendError(null);
+                    setDeliveryState('idle');
                   }
                 }}
                 onKeyDown={handleKeyDown}
                 maxLength={MAX_CHAT_LENGTH}
                 placeholder="React to the latest ball… (Enter to send, Shift+Enter for newline)"
-                className="flex-1 min-h-[44px] max-h-[120px] px-3.5 py-2.5 rounded-lg bg-[#0B0F17] border border-slate-400/20 text-sm text-white placeholder:text-slate-500 focus:border-[#22C55E] focus:outline-none resize-y"
+                className="flex-1 min-h-[44px] max-h-[120px] px-3.5 py-2.5 rounded-lg bg-[#0B0F17] border border-slate-400/20 text-sm text-white placeholder:text-slate-500 focus:border-[#22C55E] focus:outline-none disabled:opacity-60 resize-y"
               />
               <button
                 type="submit"
-                disabled={sending || !text.trim()}
+                disabled={sending || checkingStatus || !text.trim()}
                 aria-label="Send chat message"
                 className="inline-flex items-center justify-center gap-1.5 min-h-[44px] min-w-[44px] px-4 rounded-lg text-sm font-semibold bg-[#22C55E] text-[#06210F] hover:bg-[#16A34A] hover:text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shrink-0"
               >
@@ -431,11 +561,32 @@ export function ChatPanel({
                 ) : (
                   <Send className="w-4 h-4" aria-hidden="true" />
                 )}
-                <span className="hidden sm:inline">{sending ? 'Sending' : 'Send'}</span>
+                <span className="hidden sm:inline">
+                  {sending
+                    ? 'Sending'
+                    : deliveryState === 'unconfirmed_timeout'
+                    ? 'Retry'
+                    : 'Send'}
+                </span>
               </button>
             </div>
             <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span>Enter to send · Shift+Enter for new line</span>
+              <span
+                aria-live="polite"
+                className={
+                  deliveryState === 'confirmed'
+                    ? 'text-[#22C55E]'
+                    : deliveryState === 'pending'
+                    ? 'text-slate-300'
+                    : 'text-slate-500'
+                }
+              >
+                {deliveryState === 'pending'
+                  ? 'Checking moderation & saving…'
+                  : deliveryState === 'confirmed'
+                  ? 'Delivered'
+                  : 'Enter to send · Shift+Enter for new line'}
+              </span>
               <span
                 className={`font-mono tabular-nums ${
                   text.length >= 450 ? 'text-amber-400' : 'text-slate-500'

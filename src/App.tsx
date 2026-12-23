@@ -170,6 +170,7 @@ export default function App() {
     chatModeration,
     remainingChatQuota,
     sendChatMessage,
+    reconcileChat,
     loadOlderChat,
     retryLoadChat,
     askMatchQuestion,
@@ -379,6 +380,7 @@ export default function App() {
                           moderationInfo={chatModeration}
                           onOpenAuth={() => navigate('login')}
                           onSendMessage={sendChatMessage}
+                          onReconcileChat={reconcileChat}
                           onLoadOlder={loadOlderChat}
                           onRetry={retryLoadChat}
                           compact
@@ -486,6 +488,7 @@ export default function App() {
                         moderationInfo={chatModeration}
                         onOpenAuth={() => navigate('login')}
                         onSendMessage={sendChatMessage}
+                        onReconcileChat={reconcileChat}
                         onLoadOlder={loadOlderChat}
                         onRetry={retryLoadChat}
                       />

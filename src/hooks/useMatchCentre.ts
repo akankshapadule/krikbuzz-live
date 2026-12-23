@@ -816,10 +816,38 @@ export function useMatchCentre() {
     }
   }, [dataMode, selectedMatch, chatLoadingOlder, activeChatPagination]);
 
+  const reconcileChat = useCallback(
+    async (matchId?: string): Promise<ChatMessage[]> => {
+      const targetId = matchId ?? selectedMatch?.id;
+      if (dataMode !== 'live' || !targetId) return [];
+      try {
+        const res = await apiClient.getChat(targetId, { limit: CHAT_PAGE_SIZE });
+        setChatMessages((prev) => {
+          const otherMatches = prev.filter((m) => m.matchId !== targetId);
+          const roomMsgs = prev.filter((m) => m.matchId === targetId);
+          return [...otherMatches, ...mergeChatMessages(roomMsgs, res.messages)];
+        });
+        setChatModeration(res.moderation);
+        return res.messages;
+      } catch {
+        return [];
+      }
+    },
+    [dataMode, selectedMatch]
+  );
+
   const sendChatMessage = useCallback(
     async (
-      text: string
-    ): Promise<{ ok: boolean; status?: number; code?: string; message?: string }> => {
+      text: string,
+      options: { clientMessageId?: string } = {}
+    ): Promise<{
+      ok: boolean;
+      status?: number;
+      code?: string;
+      message?: string;
+      reconciled?: boolean;
+      deduplicated?: boolean;
+    }> => {
       if (!selectedMatch) return { ok: false, message: 'No active match.' };
       if (!user || !token) {
         return { ok: false, status: 401, message: 'Please sign in to join match chat.' };
@@ -837,8 +865,16 @@ export function useMatchCentre() {
       }
 
       if (dataMode === 'live') {
+        const startedAt = Date.now();
         try {
-          const res = await apiClient.sendChat(selectedMatch.id, { text: trimmed }, token);
+          const res = await apiClient.sendChat(
+            selectedMatch.id,
+            {
+              text: trimmed,
+              ...(options.clientMessageId ? { clientMessageId: options.clientMessageId } : {}),
+            },
+            token
+          );
           setChatMessages((prev) => {
             const otherMatches = prev.filter((m) => m.matchId !== selectedMatch.id);
             const roomMsgs = prev.filter((m) => m.matchId === selectedMatch.id);
@@ -848,22 +884,35 @@ export function useMatchCentre() {
             setChatModeration(res.moderation);
           }
           setChatError(null);
-          setChatTimestamps((prev) => [
-            ...prev.filter((t) => Date.now() - t < RATE_LIMIT_WINDOW_MS),
-            Date.now(),
-          ]);
-          return { ok: true };
+          if (!res.deduplicated) {
+            setChatTimestamps((prev) => [
+              ...prev.filter((t) => Date.now() - t < RATE_LIMIT_WINDOW_MS),
+              Date.now(),
+            ]);
+          }
+          return { ok: true, deduplicated: res.deduplicated };
         } catch (err) {
           if (isAbortError(err)) {
             return { ok: false, status: 0, code: 'REQUEST_ABORTED' };
           }
           if (isTimeoutError(err)) {
+            const latest = await reconcileChat(selectedMatch.id);
+            const delivered = latest.some(
+              (m) =>
+                m.userId === user.id &&
+                m.text.trim() === trimmed &&
+                new Date(m.createdAt).getTime() >= startedAt - 15_000
+            );
+            if (delivered) {
+              setChatError(null);
+              return { ok: true, reconciled: true };
+            }
             return {
               ok: false,
               status: 408,
               code: 'REQUEST_TIMEOUT',
               message:
-                'Sending is taking longer than expected. If your message appears above, it was delivered.',
+                'Delivery could not be confirmed yet. Check status before retrying — retrying uses the same message ID to prevent duplicates.',
             };
           }
           handleApiAuthError(err);
@@ -909,7 +958,7 @@ export function useMatchCentre() {
       setChatMessages((prev) => [...prev, previewMsg]);
       return { ok: true };
     },
-    [selectedMatch, user, token, dataMode, chatTimestamps, handleApiAuthError]
+    [selectedMatch, user, token, dataMode, chatTimestamps, handleApiAuthError, reconcileChat]
   );
 
   const askMatchQuestion = useCallback(
@@ -1128,6 +1177,7 @@ export function useMatchCentre() {
     chatModeration,
     remainingChatQuota,
     sendChatMessage,
+    reconcileChat,
     loadOlderChat,
     retryLoadChat,
     askMatchQuestion,
