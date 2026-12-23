@@ -89,9 +89,37 @@ const MIN_COMMENTARY_LENGTH = 10;
 const MAX_COMMENTARY_LENGTH = 300;
 const GEMINI_COMMENTARY_MAX_ATTEMPTS = 2;
 const TRANSIENT_RETRY_DELAY_MS = 250;
+const MIN_RATE_LIMIT_COOLDOWN_MS = 10_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const MIN_QUOTA_COOLDOWN_MS = 60_000;
+const MAX_QUOTA_COOLDOWN_MS = 60 * 60_000;
+
+export type CommentaryFailureCategory =
+  | 'not_configured'
+  | 'cooldown_active'
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'auth_error'
+  | 'model_not_found'
+  | 'invalid_request'
+  | 'timeout'
+  | 'provider_unavailable'
+  | 'network_error'
+  | 'empty_output'
+  | 'invalid_json'
+  | 'invalid_schema'
+  | 'grounding_rejected'
+  | 'unknown_error';
+
+interface CommentaryCooldownState {
+  untilMs: number;
+  category: 'quota_exhausted' | 'rate_limited';
+  reason: string;
+}
 
 let customClientForTest: CommentaryClientLike | null = null;
 const inFlightKeys = new Set<string>();
+let geminiCooldown: CommentaryCooldownState | null = null;
 
 export function setCommentaryClientOverride(client: CommentaryClientLike | null): void {
   customClientForTest = client;
@@ -99,6 +127,7 @@ export function setCommentaryClientOverride(client: CommentaryClientLike | null)
 
 export function clearCommentaryInFlightForTest(): void {
   inFlightKeys.clear();
+  geminiCooldown = null;
 }
 
 export function shouldGenerateCommentaryForMatch(matchId: string): boolean {
@@ -107,46 +136,186 @@ export function shouldGenerateCommentaryForMatch(matchId: string): boolean {
 }
 
 export function getSafeCommentaryConfigInfo() {
+  const now = Date.now();
+  const cooldownActive = Boolean(geminiCooldown && geminiCooldown.untilMs > now);
   return {
     configured: isGeminiConfigured(env.geminiApiKey),
     model: env.geminiCommentaryModel,
     timeoutMs: env.geminiCommentaryTimeoutMs,
     matchId: env.geminiCommentaryMatchId,
     maxAttempts: GEMINI_COMMENTARY_MAX_ATTEMPTS,
+    sdkRetriesDisabled: true,
+    cooldownActive,
+    ...(cooldownActive && geminiCooldown
+      ? {
+          cooldownCategory: geminiCooldown.category,
+          cooldownRemainingMs: geminiCooldown.untilMs - now,
+        }
+      : {}),
   };
 }
 
 function sanitizeLogReason(raw: string): string {
   return raw
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 220);
 }
 
-function extractSafeErrorInfo(err: unknown): {
+class CommentaryParseError extends Error {
+  readonly failureCategory: 'empty_output' | 'invalid_json' | 'invalid_schema';
+
+  constructor(
+    failureCategory: 'empty_output' | 'invalid_json' | 'invalid_schema',
+    message: string
+  ) {
+    super(message);
+    this.name = 'CommentaryParseError';
+    this.failureCategory = failureCategory;
+  }
+}
+
+class CommentaryTimeoutError extends Error {
+  constructor(timeoutMs: number, model: string) {
+    super(`Gemini commentary timed out after ${timeoutMs}ms (model=${model})`);
+    this.name = 'CommentaryTimeoutError';
+  }
+}
+
+function parseRetryAfterMs(message: string): number | undefined {
+  // Matches formats like "Please retry in 15h13m26s", "retry in 42.5s", "retry in 2m10s"
+  const match = message.match(
+    /retry\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i
+  );
+  if (!match) return undefined;
+  const hours = match[1] ? Number(match[1]) : 0;
+  const mins = match[2] ? Number(match[2]) : 0;
+  const secs = match[3] ? Number(match[3]) : 0;
+  const totalMs = Math.round((hours * 3600 + mins * 60 + secs) * 1000);
+  return totalMs > 0 ? totalMs : undefined;
+}
+
+function extractHttpStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  if ('status' in err && typeof err.status === 'number' && Number.isFinite(err.status)) {
+    return err.status;
+  }
+  if ('statusCode' in err && typeof err.statusCode === 'number' && Number.isFinite(err.statusCode)) {
+    return err.statusCode;
+  }
+  return undefined;
+}
+
+function isDailyQuotaMessage(lowerMsg: string): boolean {
+  return (
+    lowerMsg.includes('per day') ||
+    lowerMsg.includes('requests per day') ||
+    lowerMsg.includes('daily limit') ||
+    lowerMsg.includes('free tier') ||
+    lowerMsg.includes('quota exceeded')
+  );
+}
+
+export function classifyCommentaryError(err: unknown): {
+  failureCategory: CommentaryFailureCategory;
+  httpStatus?: number;
   errorCode?: string;
-  statusCode?: number;
+  errorName?: string;
+  retryAfterMs?: number;
   reason: string;
 } {
-  if (!err || typeof err !== 'object') {
-    return { reason: sanitizeLogReason(String(err ?? 'Unknown error')) };
+  if (err instanceof CommentaryTimeoutError) {
+    return {
+      failureCategory: 'timeout',
+      errorName: err.name,
+      reason: sanitizeLogReason(err.message),
+    };
   }
+  if (err instanceof CommentaryParseError) {
+    return {
+      failureCategory: err.failureCategory,
+      errorName: err.name,
+      reason: sanitizeLogReason(err.message),
+    };
+  }
+  if (!err || typeof err !== 'object') {
+    return {
+      failureCategory: 'unknown_error',
+      reason: sanitizeLogReason(String(err ?? 'Unknown error')),
+    };
+  }
+
   const code =
     'code' in err && typeof err.code === 'string' && err.code.trim()
       ? err.code.trim()
       : undefined;
-  const status =
-    'status' in err && typeof err.status === 'number' && Number.isFinite(err.status)
-      ? err.status
-      : undefined;
-  const name = 'name' in err && typeof err.name === 'string' ? err.name : '';
-  const message = 'message' in err && typeof err.message === 'string' ? err.message : name || 'Unknown error';
+  const httpStatus = extractHttpStatus(err);
+  const errorName = 'name' in err && typeof err.name === 'string' && err.name.trim() ? err.name.trim() : undefined;
+  const rawMessage =
+    'message' in err && typeof err.message === 'string' ? err.message : errorName || 'Unknown error';
+  const lower = rawMessage.toLowerCase();
+  const retryAfterMs = parseRetryAfterMs(rawMessage);
+
+  let failureCategory: CommentaryFailureCategory = 'unknown_error';
+  if (
+    httpStatus === 429 ||
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted')
+  ) {
+    const longRetry = retryAfterMs !== undefined && retryAfterMs >= 10 * 60_000;
+    failureCategory =
+      isDailyQuotaMessage(lower) || longRetry ? 'quota_exhausted' : 'rate_limited';
+  } else if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('permission_denied') ||
+    lower.includes('invalid api key')
+  ) {
+    failureCategory = 'auth_error';
+  } else if (httpStatus === 404 || lower.includes('not_found')) {
+    failureCategory = 'model_not_found';
+  } else if (httpStatus === 400 || lower.includes('invalid_argument')) {
+    failureCategory = 'invalid_request';
+  } else if (
+    httpStatus === 500 ||
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
+    lower.includes('overloaded') ||
+    lower.includes('high demand') ||
+    lower.includes('temporarily unavailable')
+  ) {
+    failureCategory = 'provider_unavailable';
+  } else if (
+    errorName === 'AbortError' ||
+    errorName === 'TimeoutError' ||
+    lower.includes('timed out') ||
+    lower.includes('timeout')
+  ) {
+    failureCategory = 'timeout';
+  } else if (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EAI_AGAIN' ||
+    code === 'ECONNABORTED' ||
+    lower.includes('fetch failed') ||
+    lower.includes('network')
+  ) {
+    failureCategory = 'network_error';
+  }
+
   return {
+    failureCategory,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(code ? { errorCode: code } : {}),
-    ...(status !== undefined ? { statusCode: status } : {}),
-    reason: sanitizeLogReason(message),
+    ...(errorName ? { errorName } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    reason: sanitizeLogReason(rawMessage),
   };
 }
 
@@ -157,12 +326,19 @@ function logCommentaryEvent(
     ballSeq: number;
     status: string;
     durationMs?: number;
+    latencyMs?: number;
+    timeoutMs?: number;
     source?: LiveCommentarySource;
     model?: string;
     attempt?: number;
     maxAttempts?: number;
+    failureCategory?: CommentaryFailureCategory;
     errorCode?: string;
+    errorName?: string;
+    httpStatus?: number;
     statusCode?: number;
+    retryAfterMs?: number;
+    cooldownRemainingMs?: number;
     reason?: string;
   }
 ): void {
@@ -177,24 +353,39 @@ function logCommentaryEvent(
 }
 
 function isTransientGeminiError(err: unknown): boolean {
-  if (err instanceof CommentaryTimeoutError) return false;
-  if (!err || typeof err !== 'object') return false;
-  const status = 'status' in err && typeof err.status === 'number' ? err.status : undefined;
-  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
-    return true;
-  }
-  const code = 'code' in err && typeof err.code === 'string' ? err.code : '';
-  if (code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAI_AGAIN' || code === 'ECONNABORTED') {
-    return true;
-  }
-  const msg = 'message' in err && typeof err.message === 'string' ? err.message.toLowerCase() : '';
+  const { failureCategory } = classifyCommentaryError(err);
   return (
-    msg.includes('fetch failed') ||
-    msg.includes('network') ||
-    msg.includes('overloaded') ||
-    msg.includes('temporarily unavailable') ||
-    msg.includes('rate limit')
+    failureCategory === 'rate_limited' ||
+    failureCategory === 'provider_unavailable' ||
+    failureCategory === 'network_error'
   );
+}
+
+function setGeminiCooldownFromError(
+  classified: ReturnType<typeof classifyCommentaryError>,
+  now = Date.now()
+): void {
+  if (classified.failureCategory === 'quota_exhausted') {
+    const duration = Math.min(
+      MAX_QUOTA_COOLDOWN_MS,
+      Math.max(MIN_QUOTA_COOLDOWN_MS, classified.retryAfterMs ?? 15 * 60_000)
+    );
+    geminiCooldown = {
+      untilMs: now + duration,
+      category: 'quota_exhausted',
+      reason: classified.reason,
+    };
+  } else if (classified.failureCategory === 'rate_limited') {
+    const duration = Math.min(
+      MAX_RATE_LIMIT_COOLDOWN_MS,
+      Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, classified.retryAfterMs ?? 15_000)
+    );
+    geminiCooldown = {
+      untilMs: now + duration,
+      category: 'rate_limited',
+      reason: classified.reason,
+    };
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -202,13 +393,6 @@ function sleep(ms: number): Promise<void> {
     const t = setTimeout(resolve, ms);
     t.unref?.();
   });
-}
-
-class CommentaryTimeoutError extends Error {
-  constructor(timeoutMs: number, model: string) {
-    super(`Gemini commentary timed out after ${timeoutMs}ms (model=${model})`);
-    this.name = 'CommentaryTimeoutError';
-  }
 }
 
 export function formatCommentaryContextLabel(
@@ -494,12 +678,21 @@ function stripJsonCodeFence(raw: string): string {
 
 function parseCommentaryJson(rawText: string | undefined): string {
   if (!rawText || !rawText.trim()) {
-    throw new Error('Commentary model returned empty output.');
+    throw new CommentaryParseError('empty_output', 'Commentary model returned empty output.');
   }
   const cleaned = stripJsonCodeFence(rawText);
-  const parsed = JSON.parse(cleaned) as { commentary?: unknown };
-  if (typeof parsed.commentary !== 'string' || !parsed.commentary.trim()) {
-    throw new Error('Commentary response missing non-empty "commentary" string.');
+  let parsed: { commentary?: unknown };
+  try {
+    parsed = JSON.parse(cleaned) as { commentary?: unknown };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'invalid JSON';
+    throw new CommentaryParseError('invalid_json', `Commentary response was not valid JSON: ${detail}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.commentary !== 'string' || !parsed.commentary.trim()) {
+    throw new CommentaryParseError(
+      'invalid_schema',
+      'Commentary response missing non-empty "commentary" string.'
+    );
   }
   return parsed.commentary.replace(/\s+/g, ' ').trim();
 }
@@ -528,8 +721,14 @@ async function generateWithGemini(
         },
         store: false,
       },
-      { timeout: timeoutMs }
+      {
+        timeout_ms: timeoutMs,
+        retries: { strategy: 'none' },
+      }
     );
+
+    // Prevent unhandledRejection if the provider promise rejects after our wall-clock timeout fires.
+    requestPromise.catch(() => undefined);
 
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
@@ -615,37 +814,67 @@ export const commentaryService = {
       let commentaryText = fallbackText;
       let source: LiveCommentarySource = 'fallback';
       let fallbackReason: string | undefined;
+      let fallbackCategory: CommentaryFailureCategory | undefined;
+      let fallbackHttpStatus: number | undefined;
+      let fallbackRetryAfterMs: number | undefined;
+      const model = env.geminiCommentaryModel;
+      const timeoutMs = env.geminiCommentaryTimeoutMs;
 
       const client: CommentaryClientLike | null =
         customClientForTest ??
         (isGeminiConfigured(env.geminiApiKey)
-          ? (getGeminiClient(env.geminiApiKey, env.geminiCommentaryTimeoutMs) as unknown as CommentaryClientLike)
+          ? (getGeminiClient(env.geminiApiKey, timeoutMs) as unknown as CommentaryClientLike)
           : null);
 
+      const now = Date.now();
+      if (geminiCooldown && geminiCooldown.untilMs <= now) {
+        geminiCooldown = null;
+      }
+
       if (!client) {
+        fallbackCategory = 'not_configured';
         fallbackReason = 'gemini_not_configured';
+      } else if (geminiCooldown) {
+        const cooldownRemainingMs = geminiCooldown.untilMs - now;
+        fallbackCategory = 'cooldown_active';
+        fallbackReason = `cooldown:${geminiCooldown.category}`;
+        fallbackRetryAfterMs = cooldownRemainingMs;
+        logCommentaryEvent('warn', {
+          matchId: ball.matchId,
+          ballSeq: ball.seq,
+          status: 'gemini_cooldown',
+          failureCategory: 'cooldown_active',
+          model,
+          timeoutMs,
+          cooldownRemainingMs,
+          reason: sanitizeLogReason(geminiCooldown.reason),
+        });
       } else {
-        const model = env.geminiCommentaryModel;
-        const timeoutMs = env.geminiCommentaryTimeoutMs;
         for (let attempt = 1; attempt <= GEMINI_COMMENTARY_MAX_ATTEMPTS; attempt += 1) {
           const attemptStart = Date.now();
           try {
             const candidate = await generateWithGemini(client, context, model, timeoutMs);
             const validation = validateCommentaryClaim(candidate, ball, scoreboard);
+            const latencyMs = Date.now() - attemptStart;
             if (!validation.valid) {
+              fallbackCategory = 'grounding_rejected';
               fallbackReason = `rejected:${validation.reason}`;
               logCommentaryEvent('warn', {
                 matchId: ball.matchId,
                 ballSeq: ball.seq,
                 status: 'gemini_rejected',
+                failureCategory: 'grounding_rejected',
                 model,
+                timeoutMs,
                 attempt,
                 maxAttempts: GEMINI_COMMENTARY_MAX_ATTEMPTS,
-                durationMs: Date.now() - attemptStart,
+                latencyMs,
+                durationMs: latencyMs,
                 reason: validation.reason,
               });
               break;
             }
+            geminiCooldown = null;
             commentaryText = candidate;
             source = 'ai';
             logCommentaryEvent('log', {
@@ -654,33 +883,53 @@ export const commentaryService = {
               status: 'gemini_success',
               source: 'ai',
               model,
+              timeoutMs,
               attempt,
-              durationMs: Date.now() - attemptStart,
+              latencyMs,
+              durationMs: latencyMs,
             });
             break;
           } catch (err) {
-            const info = extractSafeErrorInfo(err);
+            const classified = classifyCommentaryError(err);
+            const latencyMs = Date.now() - attemptStart;
             const canRetry =
               attempt < GEMINI_COMMENTARY_MAX_ATTEMPTS &&
               isTransientGeminiError(err) &&
               Date.now() - startedAt < timeoutMs;
 
-            fallbackReason = info.reason;
+            fallbackCategory = classified.failureCategory;
+            fallbackHttpStatus = classified.httpStatus;
+            fallbackRetryAfterMs = classified.retryAfterMs;
+            fallbackReason = classified.reason;
+
             logCommentaryEvent('warn', {
               matchId: ball.matchId,
               ballSeq: ball.seq,
               status: canRetry ? 'gemini_retry' : 'gemini_failed',
               model,
+              timeoutMs,
               attempt,
               maxAttempts: GEMINI_COMMENTARY_MAX_ATTEMPTS,
-              durationMs: Date.now() - attemptStart,
-              ...info,
+              latencyMs,
+              durationMs: latencyMs,
+              failureCategory: classified.failureCategory,
+              ...(classified.httpStatus !== undefined
+                ? { httpStatus: classified.httpStatus, statusCode: classified.httpStatus }
+                : {}),
+              ...(classified.errorCode ? { errorCode: classified.errorCode } : {}),
+              ...(classified.errorName ? { errorName: classified.errorName } : {}),
+              ...(classified.retryAfterMs !== undefined
+                ? { retryAfterMs: classified.retryAfterMs }
+                : {}),
+              reason: classified.reason,
             });
 
             if (canRetry) {
               await sleep(TRANSIENT_RETRY_DELAY_MS * attempt);
               continue;
             }
+
+            setGeminiCooldownFromError(classified);
             break;
           }
         }
@@ -692,6 +941,13 @@ export const commentaryService = {
           ballSeq: ball.seq,
           status: 'fallback_used',
           source: 'fallback',
+          model,
+          timeoutMs,
+          ...(fallbackCategory ? { failureCategory: fallbackCategory } : {}),
+          ...(fallbackHttpStatus !== undefined
+            ? { httpStatus: fallbackHttpStatus, statusCode: fallbackHttpStatus }
+            : {}),
+          ...(fallbackRetryAfterMs !== undefined ? { retryAfterMs: fallbackRetryAfterMs } : {}),
           reason: fallbackReason ?? 'fallback',
           durationMs: Date.now() - startedAt,
         });
@@ -761,12 +1017,15 @@ export const commentaryService = {
             );
           }
         } catch (syncErr) {
-          const info = extractSafeErrorInfo(syncErr);
+          const info = classifyCommentaryError(syncErr);
           logCommentaryEvent('warn', {
             matchId: ball.matchId,
             ballSeq: ball.seq,
             status: 'balls_sync_failed',
-            ...info,
+            failureCategory: info.failureCategory,
+            ...(info.errorCode ? { errorCode: info.errorCode } : {}),
+            ...(info.errorName ? { errorName: info.errorName } : {}),
+            reason: info.reason,
           });
         }
 
@@ -795,13 +1054,16 @@ export const commentaryService = {
         source: persisted.record.source,
       };
     } catch (err) {
-      const info = extractSafeErrorInfo(err);
+      const info = classifyCommentaryError(err);
       logCommentaryEvent('error', {
         matchId: ball.matchId,
         ballSeq: ball.seq,
         status: 'persist_failed',
         durationMs: Date.now() - startedAt,
-        ...info,
+        failureCategory: info.failureCategory,
+        ...(info.errorCode ? { errorCode: info.errorCode } : {}),
+        ...(info.errorName ? { errorName: info.errorName } : {}),
+        reason: info.reason,
       });
       throw err;
     } finally {
@@ -827,15 +1089,19 @@ export const commentaryService = {
       ballSeq: ball.seq,
       status: 'scheduled',
       model: env.geminiCommentaryModel,
+      timeoutMs: env.geminiCommentaryTimeoutMs,
     });
 
     void this.generateForBall(ball, match, scoreboard).catch((err) => {
-      const info = extractSafeErrorInfo(err);
+      const info = classifyCommentaryError(err);
       logCommentaryEvent('error', {
         matchId: ball.matchId,
         ballSeq: ball.seq,
         status: 'background_failed',
-        ...info,
+        failureCategory: info.failureCategory,
+        ...(info.errorCode ? { errorCode: info.errorCode } : {}),
+        ...(info.errorName ? { errorName: info.errorName } : {}),
+        reason: info.reason,
       });
     });
   },

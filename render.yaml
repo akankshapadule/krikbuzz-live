@@ -25,3 +25,29 @@ services:
       # Optional: only configure if your PostgreSQL host requires a custom CA certificate
       - key: DATABASE_SSL_CA
         sync: false
+      # Auto-simulator configuration (enabled automatically in production unless explicitly false)
+      - key: AUTO_SIMULATE_ENABLED
+        sync: false
+      - key: AUTO_SIMULATE_MATCH_ID
+        sync: false
+      - key: AUTO_SIMULATE_INTERVAL_MS
+        sync: false
+      - key: AUTO_SIMULATE_LOOP_ON_COMPLETE
+        sync: false
+      # Gemini AI (server-side only; dashboard-managed secret)
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODERATION_MODEL
+        sync: false
+      - key: GEMINI_MODERATION_TIMEOUT_MS
+        sync: false
+      - key: GEMINI_ASK_MODEL
+        sync: false
+      - key: GEMINI_ASK_TIMEOUT_MS
+        sync: false
+      - key: GEMINI_COMMENTARY_MODEL
+        sync: false
+      - key: GEMINI_COMMENTARY_TIMEOUT_MS
+        sync: false
+      - key: GEMINI_COMMENTARY_MATCH_ID
+        sync: false

@@ -161,7 +161,11 @@ function parseModerationResponse(rawText: string | undefined): ModerationResult 
     throw new Error('Moderation model returned empty output.');
   }
 
-  const parsed = JSON.parse(rawText.trim()) as {
+  const trimmed = rawText.trim();
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const cleaned = fenceMatch ? fenceMatch[1].trim() : trimmed;
+
+  const parsed = JSON.parse(cleaned) as {
     allowed?: unknown;
     category?: unknown;
     reason?: unknown;

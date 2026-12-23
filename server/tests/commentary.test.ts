@@ -13,6 +13,7 @@ import { commentaryRepository } from '../src/repositories/commentaryRepository.t
 import { matchRepository } from '../src/repositories/matchRepository.ts';
 import {
   buildDeterministicCommentary,
+  classifyCommentaryError,
   clearCommentaryInFlightForTest,
   commentaryService,
   getSafeCommentaryConfigInfo,
@@ -329,11 +330,16 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
 
     expect(createSpy).toHaveBeenCalledTimes(1);
     const callArgs = createSpy.mock.calls[0][0] as Record<string, unknown>;
+    const callOpts = createSpy.mock.calls[0][1] as Record<string, unknown>;
     expect(callArgs.store).toBe(false);
     expect(callArgs.generation_config).toEqual({ thinking_level: 'minimal' });
     expect(callArgs.response_format).toMatchObject({
       type: 'text',
       mime_type: 'application/json',
+    });
+    expect(callOpts).toEqual({
+      timeout_ms: env.geminiCommentaryTimeoutMs,
+      retries: { strategy: 'none' },
     });
     expect(String(callArgs.input)).toContain('"isBoundaryFour":true');
     expect(String(callArgs.input)).toContain('"bowler":"P. Cummins"');
@@ -427,6 +433,9 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
       makeScoreboard()
     );
     expect(res429.source).toBe('fallback');
+
+    // Clear cooldown before exercising unrelated parse/grounding sub-cases
+    clearCommentaryInFlightForTest();
 
     // 2. Empty / invalid JSON
     setCommentaryClientOverride({
@@ -705,6 +714,7 @@ describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guar
   afterEach(() => {
     clearCommentaryInFlightForTest();
     setCommentaryClientOverride(null);
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -1016,6 +1026,8 @@ describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guar
     expect(html).toContain('Innings 1');
     expect(html).toContain('Over 19.2 · AUS 181/9');
     expect(html).toContain('Over 19.1 · AUS 181/9');
+    expect(html).toContain('AI Commentary');
+    expect(html).toContain('Verified · Fallback');
     expect(html).toContain('Generating commentary for ball #123');
     expect(html).toContain('Showing latest completed entry (#122)');
   });
@@ -1168,4 +1180,189 @@ describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guar
     expect(delayedHtml).toContain('Retry');
     expect(delayedHtml).not.toContain('animate-pulse');
   });
+
+  it('does not retry daily 429 quota exhaustion, activates cooldown, logs safe diagnostics, and recovers after cooldown', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T16:00:00.000Z'));
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const secretKey = 'AIzaSyFakeSecretValueForRedactionTest12345';
+    let calls = 0;
+    const createSpy = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(
+          new Error(
+            `429 Rate limit exceeded for model gemini-3.5-flash-lite (limit: 500 requests per day on Free Tier). Please retry in 15h13m26s. key=${secretKey}`
+          ),
+          { status: 429, name: 'RateLimitError' }
+        );
+      }
+      return {
+        output_text: JSON.stringify({
+          commentary: 'R. Sharma takes 1 run off P. Cummins, moving IND to 18/1.',
+        }),
+      };
+    });
+    setCommentaryClientOverride({ interactions: { create: createSpy } });
+
+    vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockImplementation(async (_m, seq) =>
+      makeBall({ seq, id: `ball-${seq}` })
+    );
+    vi.spyOn(ballRepository, 'updateCommentary').mockResolvedValue();
+    vi.spyOn(commentaryRepository, 'insertIfAbsent').mockImplementation(async (input) => ({
+      record: {
+        id: `comm-${input.ballSeq}`,
+        matchId: input.matchId,
+        ballSeq: input.ballSeq,
+        innings: input.innings,
+        overNumber: input.overNumber,
+        contextLabel: input.contextLabel,
+        commentary: input.commentary,
+        source: input.source,
+        createdAt: new Date().toISOString(),
+      },
+      inserted: true,
+    }));
+
+    // Ball 30 hits daily 429 quota -> NO retry (called once), labeled fallback, logs sanitized diagnostics
+    const res30 = await commentaryService.generateForBall(
+      makeBall({ seq: 30, id: 'ball-30' }),
+      makeMatch(),
+      makeScoreboard()
+    );
+    expect(res30.source).toBe('fallback');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    const warnLogs = warnSpy.mock.calls.map((c) => String(c[0]));
+    expect(warnLogs.some((l) => l.includes('"failureCategory":"quota_exhausted"'))).toBe(true);
+    expect(warnLogs.some((l) => l.includes('"httpStatus":429'))).toBe(true);
+    expect(warnLogs.some((l) => l.includes(`"model":"${env.geminiCommentaryModel}"`))).toBe(true);
+    expect(warnLogs.some((l) => l.includes(`"timeoutMs":${env.geminiCommentaryTimeoutMs}`))).toBe(true);
+    expect(warnLogs.every((l) => !l.includes(secretKey))).toBe(true);
+
+    expect(getSafeCommentaryConfigInfo()).toMatchObject({
+      cooldownActive: true,
+      cooldownCategory: 'quota_exhausted',
+      sdkRetriesDisabled: true,
+    });
+
+    // Ball 31 during cooldown immediately persists fallback without calling Gemini again
+    const res31 = await commentaryService.generateForBall(
+      makeBall({ seq: 31, id: 'ball-31' }),
+      makeMatch(),
+      makeScoreboard()
+    );
+    expect(res31.source).toBe('fallback');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('"status":"gemini_cooldown"'))).toBe(true);
+
+    // After max quota cooldown expires (61 minutes), automatically probes Gemini again and recovers to source: "ai"
+    await vi.advanceTimersByTimeAsync(61 * 60_000);
+    const res32 = await commentaryService.generateForBall(
+      makeBall({ seq: 32, id: 'ball-32' }),
+      makeMatch(),
+      makeScoreboard()
+    );
+    expect(res32.source).toBe('ai');
+    expect(createSpy).toHaveBeenCalledTimes(2);
+    expect(getSafeCommentaryConfigInfo().cooldownActive).toBe(false);
+  });
+
+  it('classifies auth, model_not_found, parse, rate_limited, and redacts sensitive tokens safely', () => {
+    const auth = classifyCommentaryError(
+      Object.assign(new Error('401 API_KEY_INVALID Bearer super.secret.token'), { status: 401 })
+    );
+    expect(auth.failureCategory).toBe('auth_error');
+    expect(auth.httpStatus).toBe(401);
+    expect(auth.reason).toContain('Bearer [REDACTED]');
+    expect(auth.reason).not.toContain('super.secret.token');
+
+    const notFound = classifyCommentaryError(
+      Object.assign(new Error('404 NOT_FOUND model missing'), { statusCode: 404 })
+    );
+    expect(notFound.failureCategory).toBe('model_not_found');
+    expect(notFound.httpStatus).toBe(404);
+
+    const burstLimit = classifyCommentaryError(
+      Object.assign(new Error('429 Resource exhausted. Please retry in 12s.'), { status: 429 })
+    );
+    expect(burstLimit.failureCategory).toBe('rate_limited');
+    expect(burstLimit.retryAfterMs).toBe(12_000);
+
+    const keyLeak = classifyCommentaryError(
+      new Error('Request failed: https://example.com?key=AIzaSyAnotherFakeKey99999999999&x=1')
+    );
+    expect(keyLeak.reason).not.toContain('AIzaSyAnotherFakeKey99999999999');
+    expect(keyLeak.reason).toContain('key=[REDACTED]');
+  });
+
+  it('retries transient 429 rate_limited errors once and distinguishes empty_output, invalid_json, and invalid_schema', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockImplementation(async (_m, seq) =>
+      makeBall({ seq, id: `ball-${seq}` })
+    );
+    vi.spyOn(ballRepository, 'updateCommentary').mockResolvedValue();
+    vi.spyOn(commentaryRepository, 'insertIfAbsent').mockImplementation(async (input) => ({
+      record: {
+        id: `comm-${input.ballSeq}`,
+        matchId: input.matchId,
+        ballSeq: input.ballSeq,
+        innings: input.innings,
+        overNumber: input.overNumber,
+        contextLabel: input.contextLabel,
+        commentary: input.commentary,
+        source: input.source,
+        createdAt: new Date().toISOString(),
+      },
+      inserted: true,
+    }));
+
+    // Transient 429 recovers on attempt 2
+    let attempts = 0;
+    setCommentaryClientOverride({
+      interactions: {
+        create: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw Object.assign(new Error('429 rate limit exceeded, retry in 2s'), { status: 429 });
+          }
+          return {
+            output_text: JSON.stringify({
+              commentary: '1 run taken by R. Sharma off P. Cummins, IND 18/1.',
+            }),
+          };
+        },
+      },
+    });
+    const recovered = await commentaryService.generateForBall(
+      makeBall({ seq: 40, id: 'ball-40' }),
+      makeMatch(),
+      makeScoreboard()
+    );
+    expect(recovered.source).toBe('ai');
+    expect(attempts).toBe(2);
+
+    // empty_output
+    setCommentaryClientOverride({ interactions: { create: async () => ({ output_text: '' }) } });
+    await commentaryService.generateForBall(makeBall({ seq: 41, id: 'ball-41' }), makeMatch(), makeScoreboard());
+
+    // invalid_json
+    setCommentaryClientOverride({ interactions: { create: async () => ({ output_text: 'not json' }) } });
+    await commentaryService.generateForBall(makeBall({ seq: 42, id: 'ball-42' }), makeMatch(), makeScoreboard());
+
+    // invalid_schema
+    setCommentaryClientOverride({
+      interactions: { create: async () => ({ output_text: JSON.stringify({ text: 'wrong key' }) }) },
+    });
+    await commentaryService.generateForBall(makeBall({ seq: 43, id: 'ball-43' }), makeMatch(), makeScoreboard());
+
+    const joined = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(joined).toContain('"failureCategory":"empty_output"');
+    expect(joined).toContain('"failureCategory":"invalid_json"');
+    expect(joined).toContain('"failureCategory":"invalid_schema"');
+  });
 });
+

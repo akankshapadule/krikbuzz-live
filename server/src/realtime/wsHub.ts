@@ -37,6 +37,8 @@ export interface MatchWsHub extends CommittedDeliveryPublisher {
 
 const REPLAY_BATCH_SIZE = 1000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
+const MAX_REPLAY_QUEUE = 500;
+const MAX_BUFFERED_BYTES = 1024 * 1024; // 1 MiB backpressure ceiling per client
 
 function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
   if (!origin) return true;
@@ -44,10 +46,23 @@ function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): 
   return allowedOrigins.includes(normalized);
 }
 
-function safeSend(socket: WebSocket, payload: WebSocketInboundMessage): void {
-  if (socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify(payload));
+function safeSendRaw(socket: WebSocket, serialized: string): boolean {
+  if (socket.readyState !== WebSocket.OPEN) {
+    return false;
   }
+  if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+    socket.terminate();
+    return false;
+  }
+  socket.send(serialized);
+  return true;
+}
+
+function safeSend(socket: WebSocket, payload: WebSocketInboundMessage): boolean {
+  if (socket.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  return safeSendRaw(socket, JSON.stringify(payload));
 }
 
 export function attachMatchWebSocketHub(
@@ -211,6 +226,10 @@ export function attachMatchWebSocketHub(
         const latestMatch = (await matchRepository.findById(matchId)) ?? match;
         const snapshotBalls =
           effectiveSinceSeq === 0 ? replayed : await ballRepository.listAllForMatch(matchId);
+        if (socket.readyState !== WebSocket.OPEN) {
+          removeClient(client);
+          return;
+        }
         const currentScoreboard = buildScoreboardSnapshot(latestMatch, snapshotBalls);
 
         if (rolledOver) {
@@ -289,6 +308,10 @@ export function attachMatchWebSocketHub(
               effectiveCommentarySince,
               200
             );
+            if (socket.readyState !== WebSocket.OPEN) {
+              removeClient(client);
+              return;
+            }
             for (const entry of missedCommentary) {
               if (
                 entry.matchId === matchId &&
@@ -305,6 +328,11 @@ export function attachMatchWebSocketHub(
               commentaryErr instanceof Error ? commentaryErr.message : 'Unknown error'
             );
           }
+        }
+
+        if (socket.readyState !== WebSocket.OPEN) {
+          removeClient(client);
+          return;
         }
 
         const pendingCommentary = client.commentaryQueue
@@ -337,25 +365,39 @@ export function attachMatchWebSocketHub(
     const set = rooms.get(ball.matchId);
     if (!set || set.size === 0) return;
 
-    for (const client of set) {
+    let ballRaw: string | null = null;
+    let stateRaw: string | null = null;
+
+    for (const client of Array.from(set)) {
       if (client.socket.readyState !== WebSocket.OPEN) {
         removeClient(client);
         continue;
       }
       if (client.replaying) {
+        if (client.liveQueue.length >= MAX_REPLAY_QUEUE) {
+          client.socket.close(1011, 'Replay buffer overflow');
+          removeClient(client);
+          continue;
+        }
         client.liveQueue.push({ ball, match, scoreboard });
         continue;
       }
       if (ball.seq <= client.lastSentSeq) {
         continue;
       }
-      safeSend(client.socket, ball);
-      safeSend(client.socket, {
-        type: 'match_state',
-        matchId: ball.matchId,
-        match,
-        scoreboard,
-      });
+      if (ballRaw === null) {
+        ballRaw = JSON.stringify(ball);
+        stateRaw = JSON.stringify({
+          type: 'match_state',
+          matchId: ball.matchId,
+          match,
+          scoreboard,
+        } satisfies WebSocketInboundMessage);
+      }
+      if (!safeSendRaw(client.socket, ballRaw) || !safeSendRaw(client.socket, stateRaw!)) {
+        removeClient(client);
+        continue;
+      }
       client.lastSentSeq = ball.seq;
     }
   };
@@ -364,12 +406,15 @@ export function attachMatchWebSocketHub(
     const set = rooms.get(matchId);
     if (!set || set.size === 0) return;
 
-    for (const client of set) {
+    const raw = JSON.stringify(payload);
+    for (const client of Array.from(set)) {
       if (client.socket.readyState !== WebSocket.OPEN) {
         removeClient(client);
         continue;
       }
-      safeSend(client.socket, payload);
+      if (!safeSendRaw(client.socket, raw)) {
+        removeClient(client);
+      }
     }
   };
 
@@ -377,7 +422,14 @@ export function attachMatchWebSocketHub(
     const set = rooms.get(match.id);
     if (!set || set.size === 0) return;
 
-    for (const client of set) {
+    const raw = JSON.stringify({
+      type: 'match_reset',
+      matchId: match.id,
+      match,
+      scoreboard,
+    } satisfies WebSocketInboundMessage);
+
+    for (const client of Array.from(set)) {
       if (client.socket.readyState !== WebSocket.OPEN) {
         removeClient(client);
         continue;
@@ -385,12 +437,9 @@ export function attachMatchWebSocketHub(
       client.liveQueue = [];
       client.commentaryQueue = [];
       client.lastSentSeq = 0;
-      safeSend(client.socket, {
-        type: 'match_reset',
-        matchId: match.id,
-        match,
-        scoreboard,
-      });
+      if (!safeSendRaw(client.socket, raw)) {
+        removeClient(client);
+      }
     }
   };
 
@@ -428,20 +477,29 @@ export function attachMatchWebSocketHub(
       const set = rooms.get(commentary.matchId);
       if (!set || set.size === 0) return;
 
-      for (const client of set) {
+      let raw: string | null = null;
+      for (const client of Array.from(set)) {
         if (client.socket.readyState !== WebSocket.OPEN) {
           removeClient(client);
           continue;
         }
         if (client.replaying) {
+          if (client.commentaryQueue.length >= MAX_REPLAY_QUEUE) {
+            client.commentaryQueue.shift();
+          }
           client.commentaryQueue.push(commentary);
           continue;
         }
-        safeSend(client.socket, {
-          type: 'commentary',
-          matchId: commentary.matchId,
-          commentary,
-        });
+        if (raw === null) {
+          raw = JSON.stringify({
+            type: 'commentary',
+            matchId: commentary.matchId,
+            commentary,
+          } satisfies WebSocketInboundMessage);
+        }
+        if (!safeSendRaw(client.socket, raw)) {
+          removeClient(client);
+        }
       }
     },
     getSubscriberCount(matchId?: string): number {

@@ -845,7 +845,11 @@ function parseAskJson(rawText: string | undefined): {
     throw new Error('Ask model returned empty output.');
   }
 
-  const parsed = JSON.parse(rawText.trim()) as {
+  const trimmed = rawText.trim();
+  const fenceMatch = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  const cleaned = fenceMatch ? fenceMatch[1].trim() : trimmed;
+
+  const parsed = JSON.parse(cleaned) as {
     answer?: unknown;
     grounded?: unknown;
     refusalReason?: unknown;
