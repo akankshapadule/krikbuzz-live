@@ -518,6 +518,21 @@ export function buildDeterministicAnswer(
 
   const teamNames = match.teams.map((t) => `${t.name} (${t.code})`).join(' vs ');
 
+  // Refuse unsupported external/non-match topics before matching venue/stadium metadata keywords
+  const asksUnsupportedTopic =
+    /\b(weather|forecast|rain|raining|temperature|humidity|wind|climate|dew|monsoon|sunny|cloudy|umbrella|ticket|tickets|broadcast|tv channel|live stream|streaming|betting|odds|fantasy|dream11|injury|injured|pitch report)\b/i.test(
+      q
+    );
+  if (asksUnsupportedTopic) {
+    return {
+      answer: `That information is not recorded in the match database for ${match.title}. I can only answer questions about recorded match metadata, live scores, deliveries, and player statistics.`,
+      grounded: false,
+      refusalReason: 'insufficient_match_context',
+      source: 'deterministic',
+      generatedAt,
+    };
+  }
+
   // Match metadata questions work even before the first delivery is recorded
   if (q.includes('venue') || q.includes('where') || q.includes('stadium') || q.includes('ground') || q.includes('city')) {
     return {

@@ -303,6 +303,24 @@ describe('Ask the Match AI — grounding, safety, and resilience', () => {
     expect(buildDeterministicAnswer(context, 'Who will win next year World Cup?').grounded).toBe(false);
   });
 
+  it('refuses unsupported weather and external questions even when they mention stadium or ground', () => {
+    const context = buildGroundedMatchContext(MATCH, BALLS);
+
+    const weather = buildDeterministicAnswer(context, 'What is the stadium weather forecast tomorrow?');
+    expect(weather.grounded).toBe(false);
+    expect(weather.refusalReason).toBe('insufficient_match_context');
+    expect(weather.answer).not.toContain('Wankhede Stadium');
+
+    const rain = buildDeterministicAnswer(context, 'Will it rain at the ground?');
+    expect(rain.grounded).toBe(false);
+    expect(rain.refusalReason).toBe('insufficient_match_context');
+    expect(rain.answer).not.toContain('Wankhede Stadium');
+
+    const venue = buildDeterministicAnswer(context, 'Where is this match being played?');
+    expect(venue.grounded).toBe(true);
+    expect(venue.answer).toContain('Wankhede Stadium, Mumbai');
+  });
+
   it('handles Gemini timeout, 503 API errors, empty responses, and invalid JSON gracefully without inventing facts', async () => {
     // 1. Timeout falls back cleanly to verified deterministic answer
     const slowClient: AskClientLike = {
