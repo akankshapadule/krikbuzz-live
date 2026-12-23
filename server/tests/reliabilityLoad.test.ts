@@ -407,6 +407,57 @@ describe('Phase 12 — Production Reliability, Security & 50-Client Load Verific
     }
   });
 
+  it('delivers live balls published during async commentary replay with zero gaps or duplicates', async () => {
+    const match = makeMatch({ lastSeq: 1 });
+    const ball1 = makeBallEvent(match, [], 1);
+    const ball2 = makeBallEvent({ ...match, lastSeq: 2 }, [ball1], 2);
+
+    let releaseCommentary!: () => void;
+    const commentaryStarted = new Promise<void>((resolve) => {
+      vi.spyOn(commentaryRepository, 'listSince').mockImplementation(() => {
+        resolve();
+        return new Promise((res) => {
+          releaseCommentary = () => res([]);
+        });
+      });
+    });
+
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(match);
+    vi.spyOn(ballRepository, 'getMaxSeq').mockResolvedValue(1);
+    vi.spyOn(ballRepository, 'listSince').mockResolvedValue([ball1]);
+    vi.spyOn(ballRepository, 'listAllForMatch').mockResolvedValue([ball1]);
+
+    const { hub, port, closeAll } = await startWsServer();
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=load-test&since=0`);
+      const ballSeqs: number[] = [];
+      const gotBall2 = new Promise<void>((resolve) => {
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString()) as WebSocketInboundMessage;
+          if (msg.type === 'ball') {
+            ballSeqs.push(msg.seq);
+            if (msg.seq === 2) resolve();
+          }
+        });
+      });
+
+      await waitForOpen(ws);
+      await commentaryStarted;
+
+      const updatedMatch = { ...match, lastSeq: 2 };
+      hub.publishBall(ball2, updatedMatch, buildScoreboardSnapshot(updatedMatch, [ball1, ball2]));
+      releaseCommentary();
+
+      await gotBall2;
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(ballSeqs).toEqual([1, 2]);
+      ws.close();
+    } finally {
+      await closeAll();
+    }
+  });
+
   it('enforces WebSocket Origin allowlist, matchId regex, since validation, and connection caps', async () => {
     vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
     vi.spyOn(ballRepository, 'getMaxSeq').mockResolvedValue(0);

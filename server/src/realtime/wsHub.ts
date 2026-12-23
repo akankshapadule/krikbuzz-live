@@ -341,24 +341,28 @@ export function attachMatchWebSocketHub(
           scoreboard: effectiveScoreboard,
         });
 
-        // Flush any live deliveries committed while replay was running (strictly ascending, deduped)
-        const pending = client.liveQueue
-          .filter((item) => item.ball.seq > client.lastSentSeq)
-          .sort((a, b) => a.ball.seq - b.ball.seq);
-        client.liveQueue = [];
+        const flushLiveQueue = () => {
+          const pending = client.liveQueue
+            .filter((item) => item.ball.seq > client.lastSentSeq)
+            .sort((a, b) => a.ball.seq - b.ball.seq);
+          client.liveQueue = [];
 
-        for (const item of pending) {
-          if (item.ball.seq > client.lastSentSeq) {
-            safeSend(socket, item.ball);
-            safeSend(socket, {
-              type: 'match_state',
-              matchId: item.ball.matchId,
-              match: item.match,
-              scoreboard: item.scoreboard,
-            });
-            client.lastSentSeq = item.ball.seq;
+          for (const item of pending) {
+            if (item.ball.seq > client.lastSentSeq) {
+              safeSend(socket, item.ball);
+              safeSend(socket, {
+                type: 'match_state',
+                matchId: item.ball.matchId,
+                match: item.match,
+                scoreboard: item.scoreboard,
+              });
+              client.lastSentSeq = item.ball.seq;
+            }
           }
-        }
+        };
+
+        // Flush any live deliveries committed while replay was running (strictly ascending, deduped)
+        flushLiveQueue();
 
         // Replay missed AI/fallback commentary entries safely without ever blocking ball streaming
         const effectiveCommentarySince = rolledOver
@@ -380,17 +384,18 @@ export function attachMatchWebSocketHub(
               removeClient(client);
               return;
             }
-            const missedCeiling = resetOccurredMidReplay
-              ? client.lastSentSeq
-              : Math.max(currentMaxSeq, client.lastSentSeq);
-            for (const entry of missedCommentary) {
-              if (
-                entry.matchId === matchId &&
-                entry.ballSeq <= missedCeiling &&
-                !sentCommentarySeqs.has(entry.ballSeq)
-              ) {
-                safeSend(socket, { type: 'commentary', matchId, commentary: entry });
-                sentCommentarySeqs.add(entry.ballSeq);
+            const resetByNow = (resetEpochs.get(matchId) ?? 0) !== startResetEpoch;
+            if (!resetByNow) {
+              const missedCeiling = Math.max(currentMaxSeq, client.lastSentSeq);
+              for (const entry of missedCommentary) {
+                if (
+                  entry.matchId === matchId &&
+                  entry.ballSeq <= missedCeiling &&
+                  !sentCommentarySeqs.has(entry.ballSeq)
+                ) {
+                  safeSend(socket, { type: 'commentary', matchId, commentary: entry });
+                  sentCommentarySeqs.add(entry.ballSeq);
+                }
               }
             }
           } catch (commentaryErr) {
@@ -406,7 +411,11 @@ export function attachMatchWebSocketHub(
           return;
         }
 
-        const commentaryCeiling = resetOccurredMidReplay
+        // Flush any live deliveries queued while awaiting commentary replay (no await before replaying = false)
+        flushLiveQueue();
+
+        const resetBeforeFinish = (resetEpochs.get(matchId) ?? 0) !== startResetEpoch;
+        const commentaryCeiling = resetBeforeFinish
           ? client.lastSentSeq
           : Math.max(currentMaxSeq, client.lastSentSeq);
         const pendingCommentary = client.commentaryQueue
