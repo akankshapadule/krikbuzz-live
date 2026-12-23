@@ -514,6 +514,10 @@ export function ChatPanel({
                 ? 'Your message was rejected by moderation. Please revise it to keep the chat respectful and try again.'
                 : sendError.status === 429
                 ? `You're sending messages too quickly (max 5 per 10s). ${sendError.message}`
+                : sendError.code === 'MODERATION_QUOTA_EXHAUSTED'
+                ? 'AI moderation quota is currently exhausted. Please try again later.'
+                : sendError.code === 'MODERATION_COOLDOWN' || sendError.code === 'MODERATION_RATE_LIMITED'
+                ? 'Moderation is briefly cooling down due to high traffic. Please wait a few seconds and retry.'
                 : sendError.message}
             </span>
           </div>

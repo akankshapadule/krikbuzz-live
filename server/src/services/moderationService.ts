@@ -26,6 +26,8 @@ export interface ModerationResult {
   durationMs?: number;
   attempts?: number;
   fallbackUsed?: boolean;
+  fallbackReason?: string;
+  errorCategory?: string;
 }
 
 export interface ModerationClientLike {
@@ -199,10 +201,14 @@ function parseModerationResponse(rawText: string | undefined): ModerationResult 
 
 export function getModerationInfo(apiKey = env.geminiApiKey): ChatModerationInfo {
   const aiEnabled = isGeminiConfigured(apiKey);
-  return {
-    mode: aiEnabled ? 'gemini' : 'fallback_rules',
-    aiEnabled,
-  };
+  if (!aiEnabled) {
+    return { mode: 'fallback_rules', aiEnabled: false };
+  }
+  const modQuota = geminiQuota.canCall('moderation');
+  if (!modQuota.allowed && env.geminiModerationFallbackOnQuota) {
+    return { mode: 'fallback_rules', aiEnabled: false };
+  }
+  return { mode: 'gemini', aiEnabled: true };
 }
 
 let customClientForTest: ModerationClientLike | null = null;
@@ -245,34 +251,112 @@ class ModerationTimeoutError extends Error {
   }
 }
 
-function isRetryableProviderError(err: unknown): boolean {
-  if (isDailyQuotaExhaustedError(err)) return false;
-  if (err instanceof ModerationTimeoutError) return true;
-  if (!err || typeof err !== 'object') return false;
+type ModerationErrorCategory =
+  | 'quota_exhausted'
+  | 'rate_limited'
+  | 'timeout'
+  | 'provider_unavailable'
+  | 'auth_or_config'
+  | 'invalid_response'
+  | 'unknown_error';
 
-  const status =
-    'status' in err && typeof err.status === 'number'
-      ? err.status
-      : 'statusCode' in err && typeof err.statusCode === 'number'
-      ? err.statusCode
-      : undefined;
-  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
-    return true;
+function extractHttpStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  if ('status' in err && typeof err.status === 'number') return err.status;
+  if ('statusCode' in err && typeof err.statusCode === 'number') return err.statusCode;
+  const msg = err instanceof Error ? err.message : '';
+  const match = msg.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
+  return match ? Number(match[1]) : undefined;
+}
+
+function classifyModerationError(err: unknown): {
+  errorCategory: ModerationErrorCategory;
+  httpStatus?: number;
+  retryAfterMs?: number;
+} {
+  const httpStatus = extractHttpStatus(err);
+  const msg = err instanceof Error ? err.message : '';
+  const lower = msg.toLowerCase();
+  const retryAfterMs = parseGeminiRetryAfterMs(msg);
+
+  if (isDailyQuotaExhaustedError(err)) {
+    return { errorCategory: 'quota_exhausted', httpStatus: httpStatus ?? 429, retryAfterMs };
   }
+  if (
+    httpStatus === 429 ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too many requests')
+  ) {
+    return { errorCategory: 'rate_limited', httpStatus: httpStatus ?? 429, retryAfterMs };
+  }
+  if (err instanceof ModerationTimeoutError || lower.includes('timed out') || lower.includes('timeout')) {
+    return { errorCategory: 'timeout', httpStatus };
+  }
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    httpStatus === 404 ||
+    lower.includes('api key') ||
+    lower.includes('permission') ||
+    lower.includes('unauthorized') ||
+    lower.includes('not found')
+  ) {
+    return { errorCategory: 'auth_or_config', httpStatus };
+  }
+  if (
+    err instanceof SyntaxError ||
+    lower.includes('empty output') ||
+    lower.includes('missing boolean')
+  ) {
+    return { errorCategory: 'invalid_response', httpStatus };
+  }
+  if (
+    httpStatus === 500 ||
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
+    lower.includes('high demand') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('fetch failed') ||
+    lower.includes('network')
+  ) {
+    return { errorCategory: 'provider_unavailable', httpStatus };
+  }
+  return { errorCategory: 'unknown_error', httpStatus };
+}
 
-  const msg = err instanceof Error ? err.message.toLowerCase() : '';
-  return (
-    msg.includes('503') ||
-    msg.includes('429') ||
-    msg.includes('504') ||
-    msg.includes('high demand') ||
-    msg.includes('temporarily unavailable') ||
-    msg.includes('overloaded') ||
-    msg.includes('timed out') ||
-    msg.includes('timeout') ||
-    msg.includes('fetch failed') ||
-    msg.includes('network')
-  );
+function logModerationDiagnostic(
+  level: 'info' | 'warn' | 'error',
+  payload: Record<string, unknown>
+): void {
+  const snapshot = geminiQuota.getSnapshot();
+  const record = {
+    ...payload,
+    quotaRemaining: snapshot.remainingTotal,
+    moderationReserveRemaining: snapshot.moderationReserveRemaining,
+    cooldownActive: snapshot.cooldownActive,
+    ...(snapshot.cooldownActive
+      ? {
+          cooldownCategory: snapshot.cooldownCategory,
+          cooldownSource: snapshot.cooldownSource,
+        }
+      : {}),
+  };
+  const line = `[moderation] ${JSON.stringify(record)}`;
+  if (level === 'error') {
+    console.error(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.info(line);
+  }
+}
+
+function isRetryableProviderError(err: unknown): boolean {
+  const { errorCategory } = classifyModerationError(err);
+  return errorCategory === 'timeout' || errorCategory === 'provider_unavailable';
 }
 
 async function runSingleGeminiAttempt(
@@ -329,10 +413,14 @@ export async function moderateChatMessage(
     fallbackModel?: string | null;
     timeoutMs?: number;
     client?: ModerationClientLike;
+    fallbackOnQuota?: boolean;
+    fallbackOnError?: boolean;
   } = {}
 ): Promise<ModerationResult> {
   const apiKey = options.apiKey ?? env.geminiApiKey;
   const timeoutMs = options.timeoutMs ?? env.geminiModerationTimeoutMs;
+  const fallbackOnQuota = options.fallbackOnQuota ?? env.geminiModerationFallbackOnQuota;
+  const fallbackOnError = options.fallbackOnError ?? env.geminiModerationFallbackOnError;
   const activeClient = options.client ?? customClientForTest;
   const useGemini = Boolean(activeClient) || isGeminiConfigured(apiKey);
   const overallStart = performance.now();
@@ -340,9 +428,12 @@ export async function moderateChatMessage(
   if (!useGemini) {
     if (!fallbackNoticeLogged) {
       fallbackNoticeLogged = true;
-      console.warn(
-        '[moderation] GEMINI_API_KEY is not configured. Using deterministic fallback rule filter (AI moderation is NOT active).'
-      );
+      logModerationDiagnostic('warn', {
+        mode: 'fallback_rules',
+        errorCategory: 'gemini_not_configured',
+        fallbackConsidered: true,
+        fallbackUsed: false,
+      });
     }
     const result = moderateWithFallbackRules(text);
     return {
@@ -355,12 +446,47 @@ export async function moderateChatMessage(
 
   const modQuota = geminiQuota.canCall('moderation');
   if (!modQuota.allowed) {
-    console.warn(
-      `[moderation] Skipped Gemini call due to shared quota/cooldown (reason=${modQuota.reason ?? 'unknown'})`
-    );
+    const reason = modQuota.reason ?? 'quota_blocked';
+    if (fallbackOnQuota) {
+      const result = moderateWithFallbackRules(text);
+      const durationMs = Math.round(performance.now() - overallStart);
+      logModerationDiagnostic('warn', {
+        mode: 'fallback_rules',
+        errorCategory: reason,
+        httpStatus: 429,
+        fallbackConsidered: true,
+        fallbackUsed: true,
+        fallbackReason: reason,
+        allowed: result.allowed,
+        category: result.category,
+        durationMs,
+      });
+      return {
+        ...result,
+        durationMs,
+        attempts: 0,
+        fallbackUsed: true,
+        fallbackReason: reason,
+        errorCategory: reason,
+      };
+    }
+
+    logModerationDiagnostic('error', {
+      mode: 'gemini',
+      errorCategory: reason,
+      httpStatus: 429,
+      fallbackConsidered: false,
+      fallbackUsed: false,
+    });
+    if (reason === 'cooldown_rate_limited') {
+      throw new ServiceUnavailableError(
+        'Chat moderation is temporarily rate-limited. Please wait a few seconds and try again.',
+        'MODERATION_COOLDOWN'
+      );
+    }
     throw new ServiceUnavailableError(
-      'Chat moderation is temporarily unavailable. Please try again in a moment.',
-      'MODERATION_UNAVAILABLE'
+      'AI chat moderation quota is currently exhausted. Please try again shortly.',
+      'MODERATION_QUOTA_EXHAUSTED'
     );
   }
 
@@ -383,6 +509,9 @@ export async function moderateChatMessage(
   const modelsToTry = canTryFallback ? [primaryModel, fallbackModel as string] : [primaryModel];
   let lastErr: unknown;
   let lastModel = primaryModel;
+  let lastClassified: ReturnType<typeof classifyModerationError> = {
+    errorCategory: 'unknown_error',
+  };
   let timedOut = false;
 
   for (let i = 0; i < modelsToTry.length; i += 1) {
@@ -392,6 +521,7 @@ export async function moderateChatMessage(
     const remainingBudgetMs = timeoutMs - elapsedMs;
     if (remainingBudgetMs <= 0) {
       timedOut = true;
+      lastClassified = { errorCategory: 'timeout' };
       break;
     }
 
@@ -404,9 +534,15 @@ export async function moderateChatMessage(
       geminiQuota.recordSuccess();
       const durationMs = Math.round(performance.now() - overallStart);
       if (i > 0) {
-        console.info(
-          `[moderation] Fallback Gemini model succeeded (model=${model}, attempts=${i + 1}, durationMs=${durationMs})`
-        );
+        logModerationDiagnostic('info', {
+          mode: 'gemini',
+          model,
+          attempts: i + 1,
+          fallbackConsidered: true,
+          fallbackUsed: true,
+          fallbackReason: 'secondary_gemini_model',
+          durationMs,
+        });
       }
       return {
         ...parsed,
@@ -417,36 +553,69 @@ export async function moderateChatMessage(
       };
     } catch (err) {
       lastErr = err;
+      const classified = classifyModerationError(err);
+      lastClassified = classified;
       const attemptElapsedMs = Math.round(performance.now() - overallStart);
       const remainingAfterFail = timeoutMs - attemptElapsedMs;
-      if (isDailyQuotaExhaustedError(err)) {
-        const msg = err instanceof Error ? err.message : 'Daily quota exhausted';
+      const safeErrMsg = err instanceof Error ? err.message.slice(0, 180) : 'Unknown error';
+
+      if (classified.errorCategory === 'quota_exhausted') {
         geminiQuota.recordQuotaError(
           'moderation',
           'quota_exhausted',
-          msg,
-          parseGeminiRetryAfterMs(msg)
+          safeErrMsg,
+          classified.retryAfterMs
         );
-        console.warn(
-          `[moderation] Gemini daily quota exhausted (model=${model}, attempt=${i + 1}, elapsedMs=${attemptElapsedMs})`
-        );
+        logModerationDiagnostic('warn', {
+          mode: 'gemini',
+          model,
+          attempt: i + 1,
+          errorCategory: classified.errorCategory,
+          httpStatus: classified.httpStatus,
+          elapsedMs: attemptElapsedMs,
+          fallbackConsidered: fallbackOnQuota,
+          fallbackUsed: false,
+        });
         break;
       }
-      if (err instanceof ModerationTimeoutError) {
-        timedOut = true;
-        console.warn(
-          `[moderation] Gemini attempt timed out (model=${model}, attempt=${i + 1}, elapsedMs=${attemptElapsedMs}, attemptTimeoutMs=${attemptTimeoutMs})`
+
+      if (classified.errorCategory === 'rate_limited') {
+        geminiQuota.recordQuotaError(
+          'moderation',
+          'rate_limited',
+          safeErrMsg,
+          classified.retryAfterMs
         );
-      } else {
-        const msg = err instanceof Error ? err.message : 'Unknown moderation provider error';
-        console.warn(
-          `[moderation] Gemini attempt failed (model=${model}, attempt=${i + 1}, elapsedMs=${attemptElapsedMs}):`,
-          msg.slice(0, 200)
-        );
+        logModerationDiagnostic('warn', {
+          mode: 'gemini',
+          model,
+          attempt: i + 1,
+          errorCategory: classified.errorCategory,
+          httpStatus: classified.httpStatus,
+          elapsedMs: attemptElapsedMs,
+          fallbackConsidered: fallbackOnQuota,
+          fallbackUsed: false,
+        });
+        break;
       }
 
-      // Retry with the secondary Gemini AI model ONLY on transient failures when enough budget remains.
-      // Never fall back to rule-based moderation when Gemini is configured.
+      if (classified.errorCategory === 'timeout') {
+        timedOut = true;
+      }
+
+      logModerationDiagnostic('warn', {
+        mode: 'gemini',
+        model,
+        attempt: i + 1,
+        errorCategory: classified.errorCategory,
+        ...(classified.httpStatus ? { httpStatus: classified.httpStatus } : {}),
+        elapsedMs: attemptElapsedMs,
+        attemptTimeoutMs,
+        fallbackConsidered: i + 1 < modelsToTry.length && isRetryableProviderError(err),
+        fallbackUsed: false,
+      });
+
+      // Retry with the secondary Gemini AI model ONLY on transient non-quota failures when budget remains.
       if (
         i + 1 < modelsToTry.length &&
         isRetryableProviderError(err) &&
@@ -459,22 +628,65 @@ export async function moderateChatMessage(
   }
 
   const totalDurationMs = Math.round(performance.now() - overallStart);
-  if (timedOut || lastErr instanceof ModerationTimeoutError) {
-    console.error(
-      `[moderation] Gemini moderation timed out (lastModel=${lastModel}, durationMs=${totalDurationMs}, timeoutMs=${timeoutMs})`
+  const isQuotaOrRate =
+    lastClassified.errorCategory === 'quota_exhausted' ||
+    lastClassified.errorCategory === 'rate_limited';
+  const shouldFallbackToRules = (isQuotaOrRate && fallbackOnQuota) || fallbackOnError;
+
+  if (shouldFallbackToRules) {
+    const result = moderateWithFallbackRules(text);
+    logModerationDiagnostic('warn', {
+      mode: 'fallback_rules',
+      model: lastModel,
+      errorCategory: lastClassified.errorCategory,
+      ...(lastClassified.httpStatus ? { httpStatus: lastClassified.httpStatus } : {}),
+      fallbackConsidered: true,
+      fallbackUsed: true,
+      fallbackReason: lastClassified.errorCategory,
+      allowed: result.allowed,
+      category: result.category,
+      durationMs: totalDurationMs,
+    });
+    return {
+      ...result,
+      durationMs: totalDurationMs,
+      attempts: modelsToTry.length,
+      fallbackUsed: true,
+      fallbackReason: lastClassified.errorCategory,
+      errorCategory: lastClassified.errorCategory,
+    };
+  }
+
+  logModerationDiagnostic('error', {
+    mode: 'gemini',
+    model: lastModel,
+    errorCategory: lastClassified.errorCategory,
+    ...(lastClassified.httpStatus ? { httpStatus: lastClassified.httpStatus } : {}),
+    fallbackConsidered: fallbackOnQuota || fallbackOnError,
+    fallbackUsed: false,
+    durationMs: totalDurationMs,
+    timeoutMs,
+  });
+
+  if (lastClassified.errorCategory === 'quota_exhausted') {
+    throw new ServiceUnavailableError(
+      'AI chat moderation quota is currently exhausted. Please try again shortly.',
+      'MODERATION_QUOTA_EXHAUSTED'
     );
+  }
+  if (lastClassified.errorCategory === 'rate_limited') {
+    throw new ServiceUnavailableError(
+      'Chat moderation is temporarily rate-limited. Please wait a few seconds and try again.',
+      'MODERATION_RATE_LIMITED'
+    );
+  }
+  if (timedOut || lastErr instanceof ModerationTimeoutError) {
     throw new ServiceUnavailableError(
       'Chat moderation timed out. Please try again in a moment.',
       'MODERATION_UNAVAILABLE'
     );
   }
-
-  const msg = lastErr instanceof Error ? lastErr.message : 'Unknown moderation provider error';
-  console.error(
-    `[moderation] Gemini moderation request failed (lastModel=${lastModel}, durationMs=${totalDurationMs}):`,
-    msg.slice(0, 200)
-  );
-  // Fail closed so abusive messages cannot bypass moderation during an AI outage
+  // Fail closed so abusive messages cannot bypass moderation during non-quota outages
   throw new ServiceUnavailableError(
     'Chat moderation is temporarily unavailable. Please try again in a moment.',
     'MODERATION_UNAVAILABLE'

@@ -26,6 +26,7 @@ import {
   setChatRateLimitStoreOverride,
 } from '../src/services/chatRateLimiter.ts';
 import { clearChatServiceCachesForTest } from '../src/services/chatService.ts';
+import { resetGeminiQuotaForTest } from '../src/services/geminiQuota.ts';
 import {
   getModerationInfo,
   getSafeModerationConfigInfo,
@@ -87,6 +88,7 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     clearChatServiceCachesForTest();
+    resetGeminiQuotaForTest();
     rateLimitStore = new InMemoryRollingWindowStore();
     setChatRateLimitStoreOverride(rateLimitStore);
     setModerationClientOverride({

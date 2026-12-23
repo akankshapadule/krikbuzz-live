@@ -27,6 +27,8 @@ export interface ChatTimingData {
   moderationModel?: string;
   moderationAttempts?: number;
   moderationFallbackUsed?: boolean;
+  moderationFallbackReason?: string;
+  moderationErrorCategory?: string;
   moderationAllowed?: boolean;
   dbInsertMs?: number;
   wsBroadcastMs?: number;
@@ -184,6 +186,12 @@ export const chatService = {
         if (moderation.attempts !== undefined) timings.moderationAttempts = moderation.attempts;
         if (moderation.fallbackUsed !== undefined) {
           timings.moderationFallbackUsed = moderation.fallbackUsed;
+        }
+        if (moderation.fallbackReason) {
+          timings.moderationFallbackReason = moderation.fallbackReason;
+        }
+        if (moderation.errorCategory) {
+          timings.moderationErrorCategory = moderation.errorCategory;
         }
         timings.moderationAllowed = moderation.allowed;
       }

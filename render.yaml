@@ -41,6 +41,10 @@ services:
         sync: false
       - key: GEMINI_MODERATION_TIMEOUT_MS
         sync: false
+      - key: GEMINI_MODERATION_FALLBACK_ON_QUOTA
+        sync: false
+      - key: GEMINI_MODERATION_FALLBACK_ON_ERROR
+        sync: false
       - key: GEMINI_ASK_MODEL
         sync: false
       - key: GEMINI_ASK_TIMEOUT_MS

@@ -1673,13 +1673,31 @@ describe('Phase 11 — Gemini API Quota Optimization & Selective Commentary', ()
     expect(geminiQuota.getSnapshot().cooldownActive).toBe(true);
     expect(geminiQuota.getSnapshot().cooldownCategory).toBe('quota_exhausted');
 
-    // Moderation immediately respects shared cooldown (0 Gemini calls) and still fails closed with 503
+    // Moderation immediately respects shared cooldown (0 Gemini calls), uses safe deterministic fallback
+    // by default (blocking abuse while allowing cricket chat), and throws MODERATION_QUOTA_EXHAUSTED when strict.
     const modCreate = vi.fn(async () => ({
       output_text: JSON.stringify({ allowed: true, category: 'safe' }),
     }));
+    const safeFb = await moderateChatMessage('Great shot!', {
+      client: { interactions: { create: modCreate } },
+    });
+    expect(safeFb).toMatchObject({
+      allowed: true,
+      provider: 'fallback_rules',
+      fallbackUsed: true,
+      fallbackReason: 'cooldown_quota_exhausted',
+    });
+    const blockedFb = await moderateChatMessage('kill yourself', {
+      client: { interactions: { create: modCreate } },
+    });
+    expect(blockedFb.allowed).toBe(false);
+    expect(blockedFb.provider).toBe('fallback_rules');
     await expect(
-      moderateChatMessage('Great shot!', { client: { interactions: { create: modCreate } } })
-    ).rejects.toMatchObject({ statusCode: 503, code: 'MODERATION_UNAVAILABLE' });
+      moderateChatMessage('Great shot!', {
+        client: { interactions: { create: modCreate } },
+        fallbackOnQuota: false,
+      })
+    ).rejects.toMatchObject({ statusCode: 503, code: 'MODERATION_QUOTA_EXHAUSTED' });
     expect(modCreate).toHaveBeenCalledTimes(0);
 
     // Commentary also skips Gemini during shared cooldown

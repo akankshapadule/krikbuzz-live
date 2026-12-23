@@ -27,6 +27,8 @@ const EnvSchema = z.object({
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.coerce.number().int().min(1000).max(30000).default(15000)
   ),
+  GEMINI_MODERATION_FALLBACK_ON_QUOTA: z.string().trim().optional(),
+  GEMINI_MODERATION_FALLBACK_ON_ERROR: z.string().trim().optional(),
   GEMINI_ASK_MODEL: z.preprocess(
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.string().trim().min(1).default('gemini-3.5-flash-lite')
@@ -108,6 +110,8 @@ export interface AppConfig {
   geminiApiKey: string;
   geminiModerationModel: string;
   geminiModerationTimeoutMs: number;
+  geminiModerationFallbackOnQuota: boolean;
+  geminiModerationFallbackOnError: boolean;
   geminiAskModel: string;
   geminiAskTimeoutMs: number;
   geminiCommentaryModel: string;
@@ -185,6 +189,10 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     geminiApiKey: raw.GEMINI_API_KEY,
     geminiModerationModel: raw.GEMINI_MODERATION_MODEL,
     geminiModerationTimeoutMs: raw.GEMINI_MODERATION_TIMEOUT_MS,
+    geminiModerationFallbackOnQuota:
+      parseOptionalBoolean(raw.GEMINI_MODERATION_FALLBACK_ON_QUOTA) ?? true,
+    geminiModerationFallbackOnError:
+      parseOptionalBoolean(raw.GEMINI_MODERATION_FALLBACK_ON_ERROR) ?? false,
     geminiAskModel: raw.GEMINI_ASK_MODEL,
     geminiAskTimeoutMs: raw.GEMINI_ASK_TIMEOUT_MS,
     geminiCommentaryModel: raw.GEMINI_COMMENTARY_MODEL,

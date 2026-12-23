@@ -6,6 +6,7 @@ export type GeminiQuotaBlockReason =
   | 'cooldown_quota_exhausted'
   | 'cooldown_rate_limited'
   | 'daily_budget_exhausted'
+  | 'ask_reserved_for_moderation'
   | 'commentary_daily_limit'
   | 'commentary_reserved_headroom'
   | 'commentary_per_match_limit'
@@ -24,6 +25,8 @@ export interface GeminiQuotaSnapshot {
   remainingTotal: number;
   reservedForAsk: number;
   reservedForModeration: number;
+  askReserveRemaining: number;
+  moderationReserveRemaining: number;
   commentaryEffectiveDailyLimit: number;
   byFeature: Record<GeminiFeature, number>;
   cooldownActive: boolean;
@@ -160,6 +163,18 @@ class GeminiQuotaCoordinator {
       return { allowed: false, reason: 'daily_budget_exhausted' };
     }
 
+    if (feature === 'ask') {
+      // Protect unused moderation reserve so Ask traffic cannot starve chat moderation
+      const modRemainingReserve = Math.max(
+        0,
+        env.geminiReservedForModeration - this.counts.moderation
+      );
+      const availableToAsk = env.geminiDailyBudget - totalUsed - modRemainingReserve;
+      if (availableToAsk <= 0) {
+        return { allowed: false, reason: 'ask_reserved_for_moderation' };
+      }
+    }
+
     if (feature === 'commentary') {
       const effectiveCommentaryCap = this.getEffectiveCommentaryDailyLimit();
       if (this.counts.commentary >= effectiveCommentaryCap) {
@@ -278,6 +293,11 @@ class GeminiQuotaCoordinator {
       remainingTotal: Math.max(0, env.geminiDailyBudget - totalUsed),
       reservedForAsk: env.geminiReservedForAsk,
       reservedForModeration: env.geminiReservedForModeration,
+      askReserveRemaining: Math.max(0, env.geminiReservedForAsk - this.counts.ask),
+      moderationReserveRemaining: Math.max(
+        0,
+        env.geminiReservedForModeration - this.counts.moderation
+      ),
       commentaryEffectiveDailyLimit: this.getEffectiveCommentaryDailyLimit(),
       byFeature: { ...this.counts },
       cooldownActive: Boolean(this.cooldown),
