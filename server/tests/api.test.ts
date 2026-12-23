@@ -366,6 +366,12 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
     const unauth = await request(app).post('/api/matches/demo/simulate').send({});
     expect(unauth.status).toBe(401);
 
+    const badToken = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', 'Bearer tampered.token.value')
+      .send({});
+    expect(badToken.status).toBe(401);
+
     const fanRes = await request(app)
       .post('/api/matches/demo/simulate')
       .set('Authorization', `Bearer ${makeToken('fan')}`)
@@ -378,5 +384,178 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
       .set('Authorization', `Bearer ${makeToken('admin')}`)
       .send({});
     expect(adminRes.status).toBe(501);
+  });
+
+  it('POST /api/auth/signup normalizes email, stores a bcrypt hash, and never echoes password', async () => {
+    vi.mocked(userRepository.findByEmail).mockResolvedValue(null);
+    vi.mocked(userRepository.createFan).mockImplementation(async (input) => ({
+      id: 'user-hashed-1',
+      name: input.name,
+      email: input.email,
+      role: 'fan',
+    }));
+
+    const password = 'VeryStrongPassword!2026';
+    const res = await request(app).post('/api/auth/signup').send({
+      name: '  Test Fan  ',
+      email: '  Test.Fan@Example.COM ',
+      password,
+    });
+
+    expect(res.status).toBe(201);
+    expect(userRepository.createFan).toHaveBeenCalledTimes(1);
+    const savedArg = vi.mocked(userRepository.createFan).mock.calls[0][0];
+    expect(savedArg.name).toBe('Test Fan');
+    expect(savedArg.email).toBe('test.fan@example.com');
+    expect(savedArg.passwordHash).not.toBe(password);
+    expect(savedArg.passwordHash).toMatch(/^\$2[aby]\$/);
+    expect(await bcrypt.compare(password, savedArg.passwordHash)).toBe(true);
+    expect(JSON.stringify(res.body)).not.toContain(password);
+    expect(res.body.user.passwordHash).toBeUndefined();
+    expect(res.body.user.password_hash).toBeUndefined();
+
+    const verified = jwt.verify(res.body.token, env.jwtSecret, { algorithms: ['HS256'] }) as jwt.JwtPayload;
+    expect(verified.sub).toBe('user-hashed-1');
+    expect(verified.email).toBe('test.fan@example.com');
+    expect(verified.role).toBe('fan');
+  });
+
+  it('POST /api/auth/signup maps concurrent DB unique violation (23505) to 409 without leaking SQL details', async () => {
+    vi.mocked(userRepository.findByEmail).mockResolvedValue(null);
+    const pgDupErr = Object.assign(new Error('duplicate key value violates unique constraint "users_email_key"'), {
+      code: '23505',
+    });
+    vi.mocked(userRepository.createFan).mockRejectedValueOnce(pgDupErr);
+
+    const res = await request(app).post('/api/auth/signup').send({
+      name: 'Race Fan',
+      email: 'race@example.com',
+      password: 'StrongPassword123',
+    });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe('An account with this email already exists.');
+    expect(JSON.stringify(res.body)).not.toContain('users_email_key');
+  });
+
+  it('POST /api/auth/login returns identical generic 401 for unknown email and normalizes email case', async () => {
+    vi.mocked(userRepository.findByEmail).mockResolvedValue(null);
+
+    const res = await request(app).post('/api/auth/login').send({
+      email: '  Missing@Example.COM  ',
+      password: 'SomePassword123',
+    });
+
+    expect(userRepository.findByEmail).toHaveBeenCalledWith('missing@example.com');
+    expect(res.status).toBe(401);
+    expect(res.body.error).toBe('Invalid email or password.');
+    expect(JSON.stringify(res.body)).not.toContain('SomePassword123');
+  });
+
+  it('authenticate middleware rejects malformed headers, wrong secret, unsigned alg=none, and invalid role claims', async () => {
+    const basicHeader = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', 'Basic dXNlcjpwYXNz')
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(basicHeader.status).toBe(401);
+
+    const emptyBearer = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', 'Bearer   ')
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(emptyBearer.status).toBe(401);
+
+    const wrongSecretToken = jwt.sign(
+      { sub: 'fan-uuid', email: 'fan@example.com', name: 'Fan', role: 'fan' },
+      'completely-different-secret-key-1234567890'
+    );
+    const wrongSecretRes = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${wrongSecretToken}`)
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(wrongSecretRes.status).toBe(401);
+
+    const unsignedHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+    const unsignedPayload = Buffer.from(
+      JSON.stringify({ sub: 'admin-uuid', email: 'a@example.com', name: 'A', role: 'admin' })
+    ).toString('base64url');
+    const unsignedRes = await request(app)
+      .post('/api/matches/demo/simulate')
+      .set('Authorization', `Bearer ${unsignedHeader}.${unsignedPayload}.`)
+      .send({});
+    expect(unsignedRes.status).toBe(401);
+
+    const badRoleToken = jwt.sign(
+      { sub: 'u-1', email: 'u@example.com', name: 'U', role: 'superadmin' },
+      env.jwtSecret,
+      { algorithm: 'HS256' }
+    );
+    const badRoleRes = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${badRoleToken}`)
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(badRoleRes.status).toBe(401);
+
+    const missingSubToken = jwt.sign(
+      { email: 'u@example.com', name: 'U', role: 'fan' },
+      env.jwtSecret,
+      { algorithm: 'HS256' }
+    );
+    const missingSubRes = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${missingSubToken}`)
+      .send({ innings: 1, over: 5, bucket: '6-10' });
+    expect(missingSubRes.status).toBe(401);
+  });
+
+  it('POST /api/matches/:id/predictions binds userId from verified JWT and ignores spoofed body userId', async () => {
+    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(predictionRepository.create).mockResolvedValueOnce({
+      id: 'pred-2',
+      matchId: 'demo',
+      userId: 'fan-uuid',
+      innings: 1,
+      over: 6,
+      bucket: '11+',
+      status: 'pending',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const res = await request(app)
+      .post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${makeToken('fan')}`)
+      .send({ innings: 1, over: 6, bucket: '11+', userId: 'spoofed-admin-uuid' });
+
+    expect(res.status).toBe(201);
+    expect(predictionRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'fan-uuid',
+        matchId: 'demo',
+        innings: 1,
+        over: 6,
+        bucket: '11+',
+      })
+    );
+  });
+
+  it('POST /api/matches/:id/chat rejects invalid token and invalid message lengths', async () => {
+    const badToken = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', 'Bearer invalid.jwt.value')
+      .send({ text: 'Hello' });
+    expect(badToken.status).toBe(401);
+
+    const fanToken = makeToken('fan');
+    const emptyMsg = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ text: '   ' });
+    expect(emptyMsg.status).toBe(400);
+
+    const tooLong = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${fanToken}`)
+      .send({ text: 'x'.repeat(281) });
+    expect(tooLong.status).toBe(400);
   });
 });

@@ -14,7 +14,10 @@ function signToken(user: UserProfile): string {
       role: user.role,
     },
     env.jwtSecret,
-    { expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'] }
+    {
+      algorithm: 'HS256',
+      expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'],
+    }
   );
 }
 

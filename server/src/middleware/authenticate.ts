@@ -18,8 +18,21 @@ export function authenticate(req: Request, _res: Response, next: NextFunction): 
   }
 
   try {
-    const decoded = jwt.verify(token, env.jwtSecret) as AuthTokenPayload;
-    if (!decoded.sub || !decoded.email || (decoded.role !== 'fan' && decoded.role !== 'admin')) {
+    const raw = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] });
+    if (!raw || typeof raw !== 'object') {
+      next(new UnauthorizedError('Invalid token payload.'));
+      return;
+    }
+
+    const decoded = raw as Partial<AuthTokenPayload>;
+    if (
+      typeof decoded.sub !== 'string' ||
+      !decoded.sub ||
+      typeof decoded.email !== 'string' ||
+      !decoded.email ||
+      typeof decoded.name !== 'string' ||
+      (decoded.role !== 'fan' && decoded.role !== 'admin')
+    ) {
       next(new UnauthorizedError('Invalid token payload.'));
       return;
     }
