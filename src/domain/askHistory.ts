@@ -127,25 +127,6 @@ export function loadAskHistoryFromSession(): AskHistoryMap {
   }
 }
 
-export function isSessionStorageAvailable(): boolean {
-  const store = getSessionStorageSafe();
-  if (!store) return false;
-  const probeKey = '__krikbuzz_ask_probe__';
-  try {
-    store.setItem(probeKey, '1');
-    store.removeItem(probeKey);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function summarizeAskHistoryKeys(historyByKey: AskHistoryMap): string[] {
-  return Object.entries(historyByKey)
-    .filter(([, list]) => Array.isArray(list) && list.length > 0)
-    .map(([key, list]) => `${key} (${list.length})`);
-}
-
 export function saveAskHistoryToSession(historyByKey: AskHistoryMap): boolean {
   const store = getSessionStorageSafe();
   if (!store) return false;

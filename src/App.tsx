@@ -174,7 +174,6 @@ export default function App() {
     loadOlderChat,
     retryLoadChat,
     askHistory,
-    askDebugInfo,
     askMatchQuestion,
     clearAskHistory,
     simulateDelivery,
@@ -543,7 +542,6 @@ export default function App() {
                   dataMode={dataMode}
                   backendAvailable={backendAvailable}
                   history={askHistory}
-                  debugInfo={askDebugInfo}
                   onAskQuestion={askMatchQuestion}
                   onClearHistory={() => clearAskHistory(selectedMatch.id, dataMode)}
                 />
