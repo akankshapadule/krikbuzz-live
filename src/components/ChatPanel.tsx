@@ -10,6 +10,7 @@ import type {
 export const MAX_CHAT_LENGTH = 500;
 
 interface ChatPanelProps {
+  matchId?: string;
   messages: ChatMessage[];
   user: UserProfile | null;
   remainingQuota: number;
@@ -38,6 +39,7 @@ function formatTime(iso: string): string {
 }
 
 export function ChatPanel({
+  matchId,
   messages,
   user,
   remainingQuota,
@@ -64,6 +66,8 @@ export function ChatPanel({
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
 
   const sendingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const timedOutPendingRef = useRef<{ text: string; startedAt: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevLengthRef = useRef(messages.length);
@@ -71,6 +75,36 @@ export function ChatPanel({
   const forceScrollNextRef = useRef(false);
 
   const isReconnecting = dataMode === 'live' && streamStatus === 'reconnecting';
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setSendError(null);
+    timedOutPendingRef.current = null;
+  }, [matchId, dataMode]);
+
+  // If a send request timed out client-side but the server committed and broadcast the message
+  // over WebSocket, clear the stale timeout banner immediately so successful sends never look failed.
+  useEffect(() => {
+    const pending = timedOutPendingRef.current;
+    if (!pending || !user) return;
+    const confirmed = messages.some(
+      (m) =>
+        m.userId === user.id &&
+        m.text.trim() === pending.text &&
+        new Date(m.createdAt).getTime() >= pending.startedAt - 10_000
+    );
+    if (confirmed) {
+      timedOutPendingRef.current = null;
+      setSendError(null);
+      setText((current) => (current.trim() === pending.text ? '' : current));
+    }
+  }, [messages, user]);
 
   function updateNearBottom() {
     const el = scrollRef.current;
@@ -137,13 +171,23 @@ export function ChatPanel({
     sendingRef.current = true;
     setSending(true);
     setSendError(null);
+    timedOutPendingRef.current = null;
     forceScrollNextRef.current = true;
+    const startedAt = Date.now();
     try {
       const res = await onSendMessage(trimmed);
+      if (!isMountedRef.current) return;
       if (res.ok) {
+        timedOutPendingRef.current = null;
         setText('');
+      } else if (res.code === 'REQUEST_ABORTED') {
+        // Intentional request cancellation should never surface a red error banner
+        forceScrollNextRef.current = false;
       } else {
         forceScrollNextRef.current = false;
+        if (res.code === 'REQUEST_TIMEOUT') {
+          timedOutPendingRef.current = { text: trimmed, startedAt };
+        }
         setSendError({
           status: res.status,
           code: res.code,
@@ -152,7 +196,9 @@ export function ChatPanel({
       }
     } finally {
       sendingRef.current = false;
-      setSending(false);
+      if (isMountedRef.current) {
+        setSending(false);
+      }
     }
   }
 
@@ -323,18 +369,20 @@ export function ChatPanel({
 
       {/* Composer */}
       <div className="p-4 border-t border-slate-400/15 bg-[#0E1522] space-y-2.5">
-        {sendError && (
+        {sendError && sendError.code !== 'REQUEST_ABORTED' && (
           <div
             role="alert"
             className={`flex items-start gap-2 text-xs rounded-lg px-3 py-2 border ${
-              sendError.status === 429
+              sendError.status === 429 || sendError.code === 'REQUEST_TIMEOUT'
                 ? 'text-amber-200 bg-amber-500/10 border-amber-400/25'
                 : 'text-red-300 bg-red-500/10 border-red-400/25'
             }`}
           >
             <ShieldAlert
               className={`w-4 h-4 shrink-0 mt-0.5 ${
-                sendError.status === 429 ? 'text-amber-400' : 'text-red-400'
+                sendError.status === 429 || sendError.code === 'REQUEST_TIMEOUT'
+                  ? 'text-amber-400'
+                  : 'text-red-400'
               }`}
               aria-hidden="true"
             />

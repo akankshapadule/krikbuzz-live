@@ -366,6 +366,7 @@ export default function App() {
                           overs={matchState.currentScorecard?.overSummaries ?? []}
                         />
                         <ChatPanel
+                          matchId={selectedMatch.id}
                           messages={chatMessages}
                           user={user}
                           remainingQuota={remainingChatQuota}
@@ -472,6 +473,7 @@ export default function App() {
                   <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
                     <div className="xl:col-span-8">
                       <ChatPanel
+                        matchId={selectedMatch.id}
                         messages={chatMessages}
                         user={user}
                         remainingQuota={remainingChatQuota}

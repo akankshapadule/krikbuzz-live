@@ -27,15 +27,61 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  if (err instanceof ApiError && err.code === 'REQUEST_ABORTED') {
+    return true;
+  }
+  if (err && typeof err === 'object') {
+    const name = 'name' in err && typeof err.name === 'string' ? err.name : '';
+    const message = 'message' in err && typeof err.message === 'string' ? err.message : '';
+    if (name === 'AbortError') return true;
+    if (message.toLowerCase().includes('signal is aborted without reason')) return true;
+  }
+  return false;
+}
+
+export function isTimeoutError(err: unknown): boolean {
+  if (err instanceof ApiError && err.code === 'REQUEST_TIMEOUT') {
+    return true;
+  }
+  if (err && typeof err === 'object') {
+    const name = 'name' in err && typeof err.name === 'string' ? err.name : '';
+    if (name === 'TimeoutError') return true;
+  }
+  return false;
+}
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
 
 async function requestJson<T>(
   path: string,
   options: RequestInit & { token?: string | null; timeoutMs?: number } = {}
 ): Promise<T> {
-  const { token, timeoutMs = 8000, headers, ...rest } = options;
+  const { token, timeoutMs = 10_000, headers, signal: externalSignal, ...rest } = options;
+
+  if (externalSignal?.aborted) {
+    throw new ApiError('Request cancelled.', 0, 'REQUEST_ABORTED');
+  }
+
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  let externalAborted = false;
+
+  const onExternalAbort = () => {
+    externalAborted = true;
+    controller.abort(
+      externalSignal?.reason ?? new DOMException('Request cancelled.', 'AbortError')
+    );
+  };
+
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Request timed out.', 'TimeoutError'));
+  }, timeoutMs);
 
   try {
     const response = await fetch(`${API_BASE}${path}`, {
@@ -70,8 +116,29 @@ async function requestJson<T>(
     }
 
     return payload as T;
+  } catch (err) {
+    if (err instanceof ApiError) {
+      throw err;
+    }
+    if (externalAborted) {
+      throw new ApiError('Request cancelled.', 0, 'REQUEST_ABORTED');
+    }
+    if (timedOut || isTimeoutError(err)) {
+      throw new ApiError(
+        'The server took too long to respond. Please try again.',
+        408,
+        'REQUEST_TIMEOUT'
+      );
+    }
+    if (isAbortError(err)) {
+      throw new ApiError('Request cancelled.', 0, 'REQUEST_ABORTED');
+    }
+    throw err;
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -80,8 +147,8 @@ async function requestJson<T>(
  * Every endpoint matches the Krikbuzz Live specification verbatim.
  */
 export const apiClient = {
-  health(): Promise<HealthResponse> {
-    return requestJson<HealthResponse>('/api/health', { timeoutMs: 2500 });
+  health(options: { signal?: AbortSignal } = {}): Promise<HealthResponse> {
+    return requestJson<HealthResponse>('/api/health', { timeoutMs: 2500, signal: options.signal });
   },
 
   signup(body: { email: string; password: string; name: string }): Promise<AuthResponse> {
@@ -98,17 +165,27 @@ export const apiClient = {
     });
   },
 
-  getMatches(): Promise<{ matches: MatchSummary[] } | MatchSummary[]> {
-    return requestJson<{ matches: MatchSummary[] } | MatchSummary[]>('/api/matches');
+  getMatches(options: { signal?: AbortSignal } = {}): Promise<{ matches: MatchSummary[] } | MatchSummary[]> {
+    return requestJson<{ matches: MatchSummary[] } | MatchSummary[]>('/api/matches', {
+      signal: options.signal,
+    });
   },
 
-  getMatch(matchId: string): Promise<MatchDetailResponse> {
-    return requestJson<MatchDetailResponse>(`/api/matches/${encodeURIComponent(matchId)}`);
+  getMatch(matchId: string, options: { signal?: AbortSignal } = {}): Promise<MatchDetailResponse> {
+    return requestJson<MatchDetailResponse>(`/api/matches/${encodeURIComponent(matchId)}`, {
+      signal: options.signal,
+    });
   },
 
-  getBalls(matchId: string, since = 0): Promise<ReplayBallsResponse> {
+  getBalls(
+    matchId: string,
+    since = 0,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<ReplayBallsResponse> {
     const qs = new URLSearchParams({ since: String(since) }).toString();
-    return requestJson<ReplayBallsResponse>(`/api/matches/${encodeURIComponent(matchId)}/balls?${qs}`);
+    return requestJson<ReplayBallsResponse>(`/api/matches/${encodeURIComponent(matchId)}/balls?${qs}`, {
+      signal: options.signal,
+    });
   },
 
   submitPrediction(
@@ -128,28 +205,31 @@ export const apiClient = {
 
   getMyPredictions(
     matchId: string,
-    token: string
+    token: string,
+    options: { signal?: AbortSignal } = {}
   ): Promise<{ predictions: PredictionRecord[]; window: PredictionWindow }> {
     return requestJson<{ predictions: PredictionRecord[]; window: PredictionWindow }>(
       `/api/matches/${encodeURIComponent(matchId)}/predictions`,
-      { token }
+      { token, signal: options.signal }
     );
   },
 
   getLeaderboard(
     matchId: string,
     limit = 50,
-    offset = 0
+    offset = 0,
+    options: { signal?: AbortSignal } = {}
   ): Promise<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]> {
     const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) }).toString();
     return requestJson<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]>(
-      `/api/matches/${encodeURIComponent(matchId)}/leaderboard?${qs}`
+      `/api/matches/${encodeURIComponent(matchId)}/leaderboard?${qs}`,
+      { signal: options.signal }
     );
   },
 
   getChat(
     matchId: string,
-    options: { limit?: number; before?: string; beforeId?: string } = {}
+    options: { limit?: number; before?: string; beforeId?: string; signal?: AbortSignal } = {}
   ): Promise<ChatHistoryResponse> {
     const params = new URLSearchParams();
     if (options.limit !== undefined) params.set('limit', String(options.limit));
@@ -157,14 +237,16 @@ export const apiClient = {
     if (options.beforeId) params.set('beforeId', options.beforeId);
     const qs = params.toString();
     return requestJson<ChatHistoryResponse>(
-      `/api/matches/${encodeURIComponent(matchId)}/chat${qs ? `?${qs}` : ''}`
+      `/api/matches/${encodeURIComponent(matchId)}/chat${qs ? `?${qs}` : ''}`,
+      { timeoutMs: 15_000, signal: options.signal }
     );
   },
 
   sendChat(
     matchId: string,
     body: { text: string },
-    token: string
+    token: string,
+    options: { signal?: AbortSignal } = {}
   ): Promise<SendChatResponse> {
     return requestJson<SendChatResponse>(
       `/api/matches/${encodeURIComponent(matchId)}/chat`,
@@ -172,7 +254,8 @@ export const apiClient = {
         method: 'POST',
         body: JSON.stringify(body),
         token,
-        timeoutMs: 15000,
+        timeoutMs: 25_000,
+        signal: options.signal,
       }
     );
   },
@@ -181,7 +264,7 @@ export const apiClient = {
     return requestJson<AskMatchResponse>(`/api/matches/${encodeURIComponent(matchId)}/ask`, {
       method: 'POST',
       body: JSON.stringify(body),
-      timeoutMs: 12000,
+      timeoutMs: 15_000,
     });
   },
 

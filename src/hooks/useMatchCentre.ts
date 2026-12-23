@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { computeMatchState, mergeBallsBySeq, scorePredictionBucket } from '../domain/cricket';
-import { ApiError, apiClient } from '../services/apiClient';
+import { ApiError, apiClient, isAbortError, isTimeoutError } from '../services/apiClient';
 import { MatchStreamClient } from '../services/matchSocket';
 import {
   PREVIEW_BALLS,
@@ -84,10 +84,18 @@ export function useMatchCentre() {
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
   const wasReconnectingRef = useRef<boolean>(false);
+  const chatActionAbortRef = useRef<AbortController | null>(null);
   const tokenRef = useRef<string | null>(token);
   useEffect(() => {
     tokenRef.current = token;
   }, [token]);
+
+  useEffect(() => {
+    return () => {
+      chatActionAbortRef.current?.abort();
+      chatActionAbortRef.current = null;
+    };
+  }, [selectedMatchId, dataMode]);
 
   // Smoothly refresh remaining chat quota once the oldest hit exits the 10-second rolling window
   useEffect(() => {
@@ -248,6 +256,7 @@ export function useMatchCentre() {
 
     let cancelled = false;
     const matchId = selectedMatchId;
+    const abortController = new AbortController();
     lastSeqRef.current = 0;
 
     async function fetchAndSubscribe() {
@@ -259,15 +268,23 @@ export function useMatchCentre() {
         setStreamDetail('Synchronizing persisted deliveries from PostgreSQL...');
 
         const [detail, replay, lbRes, chatRes] = await Promise.all([
-          apiClient.getMatch(matchId),
-          apiClient.getBalls(matchId, 0),
-          apiClient.getLeaderboard(matchId),
-          apiClient.getChat(matchId, { limit: CHAT_PAGE_SIZE }).catch((err) => {
-            if (!cancelled) {
-              setChatError(err instanceof Error ? err.message : 'Unable to load chat history.');
-            }
-            return null;
-          }),
+          apiClient.getMatch(matchId, { signal: abortController.signal }),
+          apiClient.getBalls(matchId, 0, { signal: abortController.signal }),
+          apiClient.getLeaderboard(matchId, 50, 0, { signal: abortController.signal }),
+          apiClient
+            .getChat(matchId, { limit: CHAT_PAGE_SIZE, signal: abortController.signal })
+            .catch((err) => {
+              if (!cancelled && !isAbortError(err)) {
+                setChatError(
+                  isTimeoutError(err)
+                    ? 'Chat history took too long to load. Tap retry to try again.'
+                    : err instanceof Error
+                    ? err.message
+                    : 'Unable to load chat history.'
+                );
+              }
+              return null;
+            }),
         ]);
         if (cancelled) return;
 
@@ -420,7 +437,7 @@ export function useMatchCentre() {
               wasReconnectingRef.current = false;
               // Re-sync recent chat messages after a reconnect so no fan messages are missed
               void apiClient
-                .getChat(matchId, { limit: CHAT_PAGE_SIZE })
+                .getChat(matchId, { limit: CHAT_PAGE_SIZE, signal: abortController.signal })
                 .then((res) => {
                   if (cancelled) return;
                   setChatMessages((prev) => {
@@ -431,7 +448,8 @@ export function useMatchCentre() {
                   setChatModeration(res.moderation);
                   setChatError(null);
                 })
-                .catch(() => {
+                .catch((err) => {
+                  if (cancelled || isAbortError(err)) return;
                   // Keep current messages visible; user can retry or wait for next sync
                 });
             }
@@ -451,7 +469,7 @@ export function useMatchCentre() {
         wsClientRef.current = socket;
         socket.connect();
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && !isAbortError(err)) {
           setChatLoading(false);
           setLiveError(err instanceof Error ? err.message : 'Failed to load match details.');
           setStreamStatus('error');
@@ -462,6 +480,7 @@ export function useMatchCentre() {
     void fetchAndSubscribe();
     return () => {
       cancelled = true;
+      abortController.abort();
       if (wsClientRef.current) {
         wsClientRef.current.disconnect();
         wsClientRef.current = null;
@@ -715,10 +734,18 @@ export function useMatchCentre() {
 
   const retryLoadChat = useCallback(async () => {
     if (dataMode !== 'live' || !selectedMatch) return;
+    chatActionAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatActionAbortRef.current = controller;
+
     setChatLoading(true);
     setChatError(null);
     try {
-      const res = await apiClient.getChat(selectedMatch.id, { limit: CHAT_PAGE_SIZE });
+      const res = await apiClient.getChat(selectedMatch.id, {
+        limit: CHAT_PAGE_SIZE,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       setChatMessages((prev) => [
         ...prev.filter((m) => m.matchId !== selectedMatch.id),
         ...mergeChatMessages([], res.messages),
@@ -726,9 +753,19 @@ export function useMatchCentre() {
       setChatPaginationByMatch((prev) => ({ ...prev, [selectedMatch.id]: res.pagination }));
       setChatModeration(res.moderation);
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Unable to load chat messages.');
+      if (isAbortError(err)) return;
+      setChatError(
+        isTimeoutError(err)
+          ? 'Chat history took too long to load. Tap retry to try again.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to load chat messages.'
+      );
     } finally {
-      setChatLoading(false);
+      if (chatActionAbortRef.current === controller) {
+        chatActionAbortRef.current = null;
+        setChatLoading(false);
+      }
     }
   }, [dataMode, selectedMatch]);
 
@@ -742,13 +779,19 @@ export function useMatchCentre() {
     ) {
       return;
     }
+    chatActionAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatActionAbortRef.current = controller;
+
     setChatLoadingOlder(true);
     try {
       const res = await apiClient.getChat(selectedMatch.id, {
         limit: CHAT_PAGE_SIZE,
         before: activeChatPagination.nextBefore,
         beforeId: activeChatPagination.nextBeforeId ?? undefined,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       setChatMessages((prev) => {
         const otherMatches = prev.filter((m) => m.matchId !== selectedMatch.id);
         const roomMsgs = prev.filter((m) => m.matchId === selectedMatch.id);
@@ -757,9 +800,19 @@ export function useMatchCentre() {
       setChatPaginationByMatch((prev) => ({ ...prev, [selectedMatch.id]: res.pagination }));
       setChatModeration(res.moderation);
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'Unable to load older chat messages.');
+      if (isAbortError(err)) return;
+      setChatError(
+        isTimeoutError(err)
+          ? 'Loading older messages timed out. Please try again.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to load older chat messages.'
+      );
     } finally {
-      setChatLoadingOlder(false);
+      if (chatActionAbortRef.current === controller) {
+        chatActionAbortRef.current = null;
+        setChatLoadingOlder(false);
+      }
     }
   }, [dataMode, selectedMatch, chatLoadingOlder, activeChatPagination]);
 
@@ -794,20 +847,39 @@ export function useMatchCentre() {
           if (res.moderation) {
             setChatModeration(res.moderation);
           }
+          setChatError(null);
           setChatTimestamps((prev) => [
             ...prev.filter((t) => Date.now() - t < RATE_LIMIT_WINDOW_MS),
             Date.now(),
           ]);
           return { ok: true };
         } catch (err) {
+          if (isAbortError(err)) {
+            return { ok: false, status: 0, code: 'REQUEST_ABORTED' };
+          }
+          if (isTimeoutError(err)) {
+            return {
+              ok: false,
+              status: 408,
+              code: 'REQUEST_TIMEOUT',
+              message:
+                'Sending is taking longer than expected. If your message appears above, it was delivered.',
+            };
+          }
           handleApiAuthError(err);
           const status = err instanceof ApiError ? err.status : 500;
           const code = err instanceof ApiError ? err.code : undefined;
+          const message =
+            err instanceof TypeError
+              ? 'Network error — could not reach the server. Please check your connection and try again.'
+              : err instanceof Error
+              ? err.message
+              : 'Unable to send message.';
           return {
             ok: false,
             status,
             code,
-            message: err instanceof Error ? err.message : 'Unable to send message.',
+            message,
           };
         }
       }
