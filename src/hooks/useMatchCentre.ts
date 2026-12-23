@@ -4,6 +4,8 @@ import {
   clearAskHistoryForMatch,
   createAskHistoryItem,
   getAskHistoryForMatch,
+  loadAskHistoryFromSession,
+  saveAskHistoryToSession,
   type AskHistoryMap,
 } from '../domain/askHistory';
 import { computeMatchState, mergeBallsBySeq, scorePredictionBucket } from '../domain/cricket';
@@ -87,7 +89,9 @@ export function useMatchCentre() {
   const [chatModeration, setChatModeration] = useState<ChatModerationInfo | null>(null);
   const [chatTimestamps, setChatTimestamps] = useState<number[]>([]);
   const [chatQuotaTick, setChatQuotaTick] = useState<number>(0);
-  const [askHistoryByKey, setAskHistoryByKey] = useState<AskHistoryMap>({});
+  const [askHistoryByKey, setAskHistoryByKey] = useState<AskHistoryMap>(() =>
+    loadAskHistoryFromSession()
+  );
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
@@ -1003,7 +1007,11 @@ export function useMatchCentre() {
         question: trimmed,
         response,
       });
-      setAskHistoryByKey((prev) => appendAskHistoryItem(prev, item));
+      setAskHistoryByKey((prev) => {
+        const next = appendAskHistoryItem(prev, item);
+        saveAskHistoryToSession(next);
+        return next;
+      });
       return response;
     },
     [selectedMatch, activeBalls, dataMode]
@@ -1014,7 +1022,11 @@ export function useMatchCentre() {
       const targetMatchId = matchId ?? selectedMatch?.id;
       const targetMode = mode ?? dataMode;
       if (!targetMatchId) return;
-      setAskHistoryByKey((prev) => clearAskHistoryForMatch(prev, targetMode, targetMatchId));
+      setAskHistoryByKey((prev) => {
+        const next = clearAskHistoryForMatch(prev, targetMode, targetMatchId);
+        saveAskHistoryToSession(next);
+        return next;
+      });
     },
     [selectedMatch, dataMode]
   );
