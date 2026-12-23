@@ -53,7 +53,10 @@ vi.mock('../src/repositories/ballRepository.ts', () => ({
 vi.mock('../src/repositories/predictionRepository.ts', () => ({
   predictionRepository: {
     create: vi.fn(),
+    createWithClient: vi.fn(),
+    scoreOverWithClient: vi.fn().mockResolvedValue([]),
     getLeaderboard: vi.fn(),
+    getLeaderboardWithClient: vi.fn().mockResolvedValue([]),
     listByMatchAndUser: vi.fn(),
   },
 }));
@@ -314,7 +317,9 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
 
     const fanToken = makeToken('fan');
     vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
-    vi.mocked(predictionRepository.create).mockResolvedValueOnce({
+    vi.mocked(matchRepository.findByIdForUpdate).mockResolvedValue(DEMO_MATCH);
+    vi.mocked(ballRepository.listAllForMatchWithClient).mockResolvedValue(SAMPLE_BALLS);
+    vi.mocked(predictionRepository.createWithClient).mockResolvedValueOnce({
       id: 'pred-1',
       matchId: 'demo',
       userId: 'fan-uuid',
@@ -333,7 +338,7 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
     expect(created.body.prediction.bucket).toBe('6-10');
 
     const dupError = Object.assign(new Error('duplicate'), { code: '23505' });
-    vi.mocked(predictionRepository.create).mockRejectedValueOnce(dupError);
+    vi.mocked(predictionRepository.createWithClient).mockRejectedValueOnce(dupError);
     const dupRes = await request(app)
       .post('/api/matches/demo/predictions')
       .set('Authorization', `Bearer ${fanToken}`)
@@ -598,8 +603,9 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
   });
 
   it('POST /api/matches/:id/predictions binds userId from verified JWT and ignores spoofed body userId', async () => {
-    vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
-    vi.mocked(predictionRepository.create).mockResolvedValueOnce({
+    vi.mocked(matchRepository.findByIdForUpdate).mockResolvedValueOnce(DEMO_MATCH);
+    vi.mocked(ballRepository.listAllForMatchWithClient).mockResolvedValueOnce(SAMPLE_BALLS);
+    vi.mocked(predictionRepository.createWithClient).mockResolvedValueOnce({
       id: 'pred-2',
       matchId: 'demo',
       userId: 'fan-uuid',
@@ -616,7 +622,8 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
       .send({ innings: 1, over: 6, bucket: '11+', userId: 'spoofed-admin-uuid' });
 
     expect(res.status).toBe(201);
-    expect(predictionRepository.create).toHaveBeenCalledWith(
+    expect(predictionRepository.createWithClient).toHaveBeenCalledWith(
+      expect.anything(),
       expect.objectContaining({
         userId: 'fan-uuid',
         matchId: 'demo',

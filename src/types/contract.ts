@@ -189,6 +189,17 @@ export interface MatchDetailResponse {
   scoreboard: ScoreboardSnapshot;
 }
 
+export interface PredictionWindow {
+  matchId: string;
+  matchStatus: MatchStatus;
+  currentInnings: 1 | 2;
+  currentOver: number;
+  ballsInCurrentOver: number;
+  nextOpenOver: number | null;
+  lockedOvers: number[];
+  isOpen: boolean;
+}
+
 export type WebSocketInboundMessage =
   | BallEvent
   | { type: 'match_state'; matchId: string; match: MatchSummary; scoreboard: ScoreboardSnapshot }
@@ -196,7 +207,18 @@ export type WebSocketInboundMessage =
   | { type: 'replay_start'; matchId: string; fromSeq: number; count: number }
   | { type: 'replay_end'; matchId: string; lastSeq: number }
   | { type: 'chat'; message: ChatMessage }
-  | { type: 'prediction_scored'; matchId: string; innings: 1 | 2; over: number }
+  | { type: 'prediction_submitted'; matchId: string; innings: 1 | 2; over: number }
+  | { type: 'prediction_locked'; matchId: string; innings: 1 | 2; over: number }
+  | {
+      type: 'prediction_scored';
+      matchId: string;
+      innings: 1 | 2;
+      over: number;
+      actualRuns?: number;
+      actualBucket?: PredictionBucket;
+      scoredCount?: number;
+    }
+  | { type: 'leaderboard_updated'; matchId: string; leaderboard: LeaderboardEntry[] }
   | { type: 'error'; message: string };
 
 export type StreamStatus =

@@ -8,6 +8,8 @@ interface LeaderboardViewProps {
   weeklyEntries?: LeaderboardEntry[];
   currentUserId?: string;
   showTabs?: boolean;
+  mode?: 'live' | 'preview';
+  loading?: boolean;
 }
 
 export function LeaderboardView({
@@ -15,11 +17,24 @@ export function LeaderboardView({
   weeklyEntries,
   currentUserId,
   showTabs = false,
+  mode = 'preview',
+  loading = false,
 }: LeaderboardViewProps) {
   const [scope, setScope] = useState<LeaderboardScope>('match');
 
   const activeEntries =
     scope === 'weekly' && weeklyEntries && weeklyEntries.length > 0 ? weeklyEntries : entries;
+
+  if (loading) {
+    return (
+      <section
+        aria-label="Prediction leaderboard"
+        className="rounded-2xl bg-[#111827] border border-slate-400/15 p-6 text-sm text-slate-400"
+      >
+        Loading live leaderboard...
+      </section>
+    );
+  }
 
   if (activeEntries.length === 0) {
     return (
@@ -39,7 +54,8 @@ export function LeaderboardView({
         <div>
           <h2 className="font-display text-xl sm:text-2xl font-semibold text-white">Leaderboard</h2>
           <p className="text-xs text-slate-400">
-            {scope === 'match' ? 'Current match standings' : 'Weekly community standings'} · Demo
+            {scope === 'match' ? 'Current match standings' : 'Weekly community standings'} ·{' '}
+            {mode === 'live' ? 'Live' : 'Preview'}
           </p>
         </div>
 
@@ -127,17 +143,13 @@ export function LeaderboardView({
               <th className="py-3 pl-4 sm:pl-5 pr-2 w-12">Rank</th>
               <th className="py-3 px-2">Fan</th>
               <th className="py-3 px-2 text-right">Exact</th>
-              <th className="py-3 px-2 text-right hidden sm:table-cell">Accuracy</th>
+              <th className="py-3 px-2 text-right hidden sm:table-cell">Near</th>
               <th className="py-3 pl-2 pr-4 sm:pr-5 text-right">Pts</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-400/10 text-sm">
             {activeEntries.map((entry) => {
               const isSelf = Boolean(currentUserId) && entry.userId === currentUserId;
-              const accuracy =
-                entry.predictionsCount > 0
-                  ? Math.round((entry.exactHits / entry.predictionsCount) * 100)
-                  : 0;
               const initials = entry.name
                 .split(' ')
                 .map((p) => p[0])
@@ -186,8 +198,8 @@ export function LeaderboardView({
                   <td className="py-3.5 px-2 text-right font-mono text-slate-300 tabular-nums">
                     {entry.exactHits}
                   </td>
-                  <td className="py-3.5 px-2 text-right font-mono text-slate-300 tabular-nums hidden sm:table-cell">
-                    {accuracy}%
+                  <td className="py-3.5 px-2 text-right font-mono text-amber-300/90 tabular-nums hidden sm:table-cell">
+                    {entry.adjacentHits}
                   </td>
                   <td className="py-3.5 pl-2 pr-4 sm:pr-5 text-right font-mono font-semibold text-white tabular-nums">
                     {entry.points}

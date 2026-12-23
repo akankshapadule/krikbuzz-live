@@ -292,6 +292,19 @@ export function attachMatchWebSocketHub(
     }
   };
 
+  const broadcastToRoom = (matchId: string, payload: WebSocketInboundMessage) => {
+    const set = rooms.get(matchId);
+    if (!set || set.size === 0) return;
+
+    for (const client of set) {
+      if (client.socket.readyState !== WebSocket.OPEN) {
+        removeClient(client);
+        continue;
+      }
+      safeSend(client.socket, payload);
+    }
+  };
+
   const publishReset = (match: MatchSummary, scoreboard: ScoreboardSnapshot) => {
     const set = rooms.get(match.id);
     if (!set || set.size === 0) return;
@@ -315,6 +328,26 @@ export function attachMatchWebSocketHub(
   return {
     publishBall,
     publishReset,
+    publishPredictionSubmitted(matchId, innings, over) {
+      broadcastToRoom(matchId, { type: 'prediction_submitted', matchId, innings, over });
+    },
+    publishPredictionLocked(matchId, innings, over) {
+      broadcastToRoom(matchId, { type: 'prediction_locked', matchId, innings, over });
+    },
+    publishPredictionScored(event) {
+      broadcastToRoom(event.matchId, {
+        type: 'prediction_scored',
+        matchId: event.matchId,
+        innings: event.innings,
+        over: event.over,
+        actualRuns: event.actualRuns,
+        actualBucket: event.actualBucket,
+        scoredCount: event.scoredCount,
+      });
+    },
+    publishLeaderboardUpdated(matchId, leaderboard) {
+      broadcastToRoom(matchId, { type: 'leaderboard_updated', matchId, leaderboard });
+    },
     getSubscriberCount(matchId?: string): number {
       if (matchId) return rooms.get(matchId)?.size ?? 0;
       let total = 0;

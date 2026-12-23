@@ -1,7 +1,9 @@
 import type {
   BallEvent,
   ChatMessage,
+  LeaderboardEntry,
   MatchSummary,
+  PredictionBucket,
   ScoreboardSnapshot,
   StreamStatus,
   WebSocketInboundMessage,
@@ -15,7 +17,14 @@ export interface MatchSocketOptions {
   onMatchReset?: (match: MatchSummary, scoreboard: ScoreboardSnapshot) => void;
   onGapDetected?: (fromSeq: number) => void;
   onChat?: (message: ChatMessage) => void;
-  onPredictionScored?: (innings: 1 | 2, over: number) => void;
+  onPredictionSubmitted?: (innings: 1 | 2, over: number) => void;
+  onPredictionLocked?: (innings: 1 | 2, over: number) => void;
+  onPredictionScored?: (
+    innings: 1 | 2,
+    over: number,
+    details?: { actualRuns?: number; actualBucket?: PredictionBucket; scoredCount?: number }
+  ) => void;
+  onLeaderboardUpdated?: (leaderboard: LeaderboardEntry[]) => void;
   onStatusChange: (status: StreamStatus, detail?: string) => void;
 }
 
@@ -195,8 +204,27 @@ export class MatchStreamClient {
       return;
     }
 
+    if (message.type === 'prediction_submitted' && this.options.onPredictionSubmitted) {
+      this.options.onPredictionSubmitted(message.innings, message.over);
+      return;
+    }
+
+    if (message.type === 'prediction_locked' && this.options.onPredictionLocked) {
+      this.options.onPredictionLocked(message.innings, message.over);
+      return;
+    }
+
     if (message.type === 'prediction_scored' && this.options.onPredictionScored) {
-      this.options.onPredictionScored(message.innings, message.over);
+      this.options.onPredictionScored(message.innings, message.over, {
+        actualRuns: message.actualRuns,
+        actualBucket: message.actualBucket,
+        scoredCount: message.scoredCount,
+      });
+      return;
+    }
+
+    if (message.type === 'leaderboard_updated' && this.options.onLeaderboardUpdated) {
+      this.options.onLeaderboardUpdated(message.leaderboard);
       return;
     }
 

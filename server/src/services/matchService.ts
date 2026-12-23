@@ -1,10 +1,21 @@
+import type { PoolClient } from 'pg';
 import { withTransaction } from '../config/database.ts';
-import { publishCommittedDelivery, publishCommittedReset } from '../realtime/broadcaster.ts';
+import {
+  publishCommittedDelivery,
+  publishCommittedReset,
+  publishLeaderboardUpdated,
+  publishPredictionLocked,
+  publishPredictionScored,
+  type PredictionScoredEvent,
+} from '../realtime/broadcaster.ts';
 import { ballRepository } from '../repositories/ballRepository.ts';
 import { matchRepository } from '../repositories/matchRepository.ts';
+import { predictionRepository } from '../repositories/predictionRepository.ts';
 import { buildScoreboardSnapshot, planNextDelivery } from './cricketSimulator.ts';
+import { evaluateOverLifecycleAfterBall } from './predictionEngine.ts';
 import type {
   BallEvent,
+  LeaderboardEntry,
   MatchDetailResponse,
   MatchSummary,
   ScoreboardSnapshot,
@@ -23,6 +34,75 @@ export interface AutoTickOptions {
   loopOnComplete?: boolean;
   now?: () => number;
   rng?: () => number;
+}
+
+interface PredictionPostCommitEvents {
+  lockedOver: { matchId: string; innings: 1 | 2; over: number } | null;
+  scoredEvent: PredictionScoredEvent | null;
+  leaderboard: LeaderboardEntry[] | null;
+}
+
+async function processOverPredictionsInTx(
+  client: PoolClient,
+  insertedBall: BallEvent,
+  allBallsAfter: BallEvent[]
+): Promise<PredictionPostCommitEvents> {
+  const lifecycle = evaluateOverLifecycleAfterBall(insertedBall, allBallsAfter);
+  const lockedOver = lifecycle.lockedOver
+    ? {
+        matchId: insertedBall.matchId,
+        innings: lifecycle.lockedOver.innings,
+        over: lifecycle.lockedOver.over,
+      }
+    : null;
+
+  let scoredEvent: PredictionScoredEvent | null = null;
+  let leaderboard: LeaderboardEntry[] | null = null;
+
+  if (lifecycle.completedOver && typeof predictionRepository.scoreOverWithClient === 'function') {
+    const scoredRows = await predictionRepository.scoreOverWithClient(
+      client,
+      insertedBall.matchId,
+      lifecycle.completedOver.innings,
+      lifecycle.completedOver.over,
+      lifecycle.completedOver.actualRuns,
+      lifecycle.completedOver.actualBucket
+    );
+    if (scoredRows.length > 0) {
+      scoredEvent = {
+        matchId: insertedBall.matchId,
+        innings: lifecycle.completedOver.innings,
+        over: lifecycle.completedOver.over,
+        actualRuns: lifecycle.completedOver.actualRuns,
+        actualBucket: lifecycle.completedOver.actualBucket,
+        scoredCount: scoredRows.length,
+      };
+      if (typeof predictionRepository.getLeaderboardWithClient === 'function') {
+        leaderboard = await predictionRepository.getLeaderboardWithClient(
+          client,
+          insertedBall.matchId
+        );
+      }
+    }
+  }
+
+  return { lockedOver, scoredEvent, leaderboard };
+}
+
+function emitPostCommitPredictionEvents(events: PredictionPostCommitEvents): void {
+  if (events.lockedOver) {
+    publishPredictionLocked(
+      events.lockedOver.matchId,
+      events.lockedOver.innings,
+      events.lockedOver.over
+    );
+  }
+  if (events.scoredEvent) {
+    publishPredictionScored(events.scoredEvent);
+  }
+  if (events.leaderboard && events.scoredEvent) {
+    publishLeaderboardUpdated(events.scoredEvent.matchId, events.leaderboard);
+  }
 }
 
 /** Deterministic signed 32-bit FNV-1a hash for PostgreSQL pg_try_advisory_xact_lock. */
@@ -81,15 +161,19 @@ export const matchService = {
 
   /**
    * Simulate and persist a single delivery atomically inside a PostgreSQL transaction.
-   * Serializes concurrent calls using `SELECT ... FOR UPDATE` on the match row and
-   * broadcasts to WebSocket subscribers ONLY after the transaction commits.
+   * Serializes concurrent calls using `SELECT ... FOR UPDATE` on the match row,
+   * scores completed overs atomically inside the same transaction, and broadcasts
+   * to WebSocket subscribers ONLY after the transaction commits.
    */
   async simulateNextBall(
     matchId: string,
     options: SimulateBallRequest = {},
     rng: () => number = Math.random
   ): Promise<SimulateBallResponse> {
-    let committed: SimulateBallResponse;
+    let committed: {
+      response: SimulateBallResponse;
+      predictionEvents: PredictionPostCommitEvents;
+    };
     try {
       committed = await withTransaction(async (client) => {
         const lockedMatch = await matchRepository.findByIdForUpdate(client, matchId);
@@ -111,11 +195,19 @@ export const matchService = {
 
         const allBallsAfter = [...existingBalls, insertedBall];
         const scoreboard = buildScoreboardSnapshot(updatedMatch, allBallsAfter);
+        const predictionEvents = await processOverPredictionsInTx(
+          client,
+          insertedBall,
+          allBallsAfter
+        );
 
         return {
-          ball: insertedBall,
-          match: updatedMatch,
-          scoreboard,
+          response: {
+            ball: insertedBall,
+            match: updatedMatch,
+            scoreboard,
+          },
+          predictionEvents,
         };
       });
     } catch (err) {
@@ -125,9 +217,14 @@ export const matchService = {
       throw err;
     }
 
-    // Strictly AFTER PostgreSQL COMMIT: broadcast persisted delivery to WebSocket hub
-    publishCommittedDelivery(committed.ball, committed.match, committed.scoreboard);
-    return committed;
+    // Strictly AFTER PostgreSQL COMMIT: broadcast persisted delivery & prediction updates
+    publishCommittedDelivery(
+      committed.response.ball,
+      committed.response.match,
+      committed.response.scoreboard
+    );
+    emitPostCommitPredictionEvents(committed.predictionEvents);
+    return committed.response;
   },
 
   /**
@@ -138,9 +235,10 @@ export const matchService = {
    *    plus a `FOR UPDATE` row lock on `matches` — compatible with both Supabase Session Pooler
    *    and Transaction Pooler.
    * 2. Checks the latest persisted ball timestamp to avoid double-ticking across instances.
-   * 3. Reuses the exact `planNextDelivery` and `buildScoreboardSnapshot` domain logic.
+   * 3. Reuses the exact `planNextDelivery`, `buildScoreboardSnapshot`, and over prediction
+   *    scoring logic atomically inside the same transaction.
    * 4. When `loopOnComplete` is true and the match completes, atomically resets only this
-   *    match's `balls` and state (preventing unbounded Supabase table growth) and broadcasts
+   *    match's `balls` and state — prediction history is NEVER deleted — and broadcasts
    *    a `match_reset` event strictly after COMMIT.
    * 5. Never broadcasts anything if the transaction rolls back or fails.
    */
@@ -154,81 +252,104 @@ export const matchService = {
     const rng = options.rng ?? Math.random;
     const lockKey = computeSimulatorLockKey(matchId);
 
-    const committed: AutoTickResult = await withTransaction(async (client) => {
-      const acquired = await matchRepository.tryAcquireSimulatorLock(client, lockKey);
-      if (!acquired) {
-        return { action: 'skipped_locked' };
-      }
-
-      const lockedMatch = await matchRepository.findByIdForUpdate(client, matchId);
-      if (!lockedMatch) {
-        return { action: 'skipped_missing' };
-      }
-
-      if (minIntervalMs > 0) {
-        const latestAt = await ballRepository.getLatestBallTimestampWithClient(client, matchId);
-        if (latestAt && nowMs - latestAt.getTime() < minIntervalMs) {
-          return { action: 'skipped_recent' };
+    const committed = await withTransaction(
+      async (
+        client
+      ): Promise<{ result: AutoTickResult; predictionEvents: PredictionPostCommitEvents | null }> => {
+        const acquired = await matchRepository.tryAcquireSimulatorLock(client, lockKey);
+        if (!acquired) {
+          return { result: { action: 'skipped_locked' }, predictionEvents: null };
         }
-      }
 
-      if (lockedMatch.status === 'completed') {
-        if (!loopOnComplete) {
-          return { action: 'skipped_completed' };
+        const lockedMatch = await matchRepository.findByIdForUpdate(client, matchId);
+        if (!lockedMatch) {
+          return { result: { action: 'skipped_missing' }, predictionEvents: null };
         }
-        const initialTeams = resolveInitialTeams(lockedMatch);
-        await ballRepository.deleteAllForMatchWithClient(client, matchId);
-        const resetMatch = await matchRepository.updateState(
+
+        if (minIntervalMs > 0) {
+          const latestAt = await ballRepository.getLatestBallTimestampWithClient(client, matchId);
+          if (latestAt && nowMs - latestAt.getTime() < minIntervalMs) {
+            return { result: { action: 'skipped_recent' }, predictionEvents: null };
+          }
+        }
+
+        if (lockedMatch.status === 'completed') {
+          if (!loopOnComplete) {
+            return { result: { action: 'skipped_completed' }, predictionEvents: null };
+          }
+          const initialTeams = resolveInitialTeams(lockedMatch);
+          // Only delete balls for this match; prediction history is preserved permanently
+          await ballRepository.deleteAllForMatchWithClient(client, matchId);
+          const resetMatch = await matchRepository.updateState(
+            client,
+            matchId,
+            {
+              status: 'live',
+              currentInnings: 1,
+              battingTeamCode: initialTeams.battingTeamCode,
+              bowlingTeamCode: initialTeams.bowlingTeamCode,
+              targetScore: null,
+              resultText: null,
+            },
+            0
+          );
+          const resetScoreboard = buildScoreboardSnapshot(resetMatch, []);
+          return {
+            result: {
+              action: 'reset',
+              match: resetMatch,
+              scoreboard: resetScoreboard,
+            },
+            predictionEvents: null,
+          };
+        }
+
+        const existingBalls = await ballRepository.listAllForMatchWithClient(client, matchId);
+        const nextSeq = await ballRepository.getNextSeq(client, matchId);
+
+        const plan = planNextDelivery(lockedMatch, existingBalls, nextSeq, { outcome: 'auto' }, rng);
+        const insertedBall = await ballRepository.insertWithClient(client, plan.ball);
+        const updatedMatch = await matchRepository.updateState(
           client,
           matchId,
-          {
-            status: 'live',
-            currentInnings: 1,
-            battingTeamCode: initialTeams.battingTeamCode,
-            bowlingTeamCode: initialTeams.bowlingTeamCode,
-            targetScore: null,
-            resultText: null,
-          },
-          0
+          plan.matchPatch,
+          insertedBall.seq
         );
-        const resetScoreboard = buildScoreboardSnapshot(resetMatch, []);
+
+        const allBallsAfter = [...existingBalls, insertedBall];
+        const scoreboard = buildScoreboardSnapshot(updatedMatch, allBallsAfter);
+        const predictionEvents = await processOverPredictionsInTx(
+          client,
+          insertedBall,
+          allBallsAfter
+        );
+
         return {
-          action: 'reset',
-          match: resetMatch,
-          scoreboard: resetScoreboard,
+          result: {
+            action: 'simulated',
+            ball: insertedBall,
+            match: updatedMatch,
+            scoreboard,
+          },
+          predictionEvents,
         };
       }
-
-      const existingBalls = await ballRepository.listAllForMatchWithClient(client, matchId);
-      const nextSeq = await ballRepository.getNextSeq(client, matchId);
-
-      const plan = planNextDelivery(lockedMatch, existingBalls, nextSeq, { outcome: 'auto' }, rng);
-      const insertedBall = await ballRepository.insertWithClient(client, plan.ball);
-      const updatedMatch = await matchRepository.updateState(
-        client,
-        matchId,
-        plan.matchPatch,
-        insertedBall.seq
-      );
-
-      const allBallsAfter = [...existingBalls, insertedBall];
-      const scoreboard = buildScoreboardSnapshot(updatedMatch, allBallsAfter);
-
-      return {
-        action: 'simulated',
-        ball: insertedBall,
-        match: updatedMatch,
-        scoreboard,
-      };
-    });
+    );
 
     // Strictly AFTER PostgreSQL COMMIT: broadcast to WebSocket subscribers
-    if (committed.action === 'simulated') {
-      publishCommittedDelivery(committed.ball, committed.match, committed.scoreboard);
-    } else if (committed.action === 'reset') {
-      publishCommittedReset(committed.match, committed.scoreboard);
+    if (committed.result.action === 'simulated') {
+      publishCommittedDelivery(
+        committed.result.ball,
+        committed.result.match,
+        committed.result.scoreboard
+      );
+      if (committed.predictionEvents) {
+        emitPostCommitPredictionEvents(committed.predictionEvents);
+      }
+    } else if (committed.result.action === 'reset') {
+      publishCommittedReset(committed.result.match, committed.result.scoreboard);
     }
 
-    return committed;
+    return committed.result;
   },
 };

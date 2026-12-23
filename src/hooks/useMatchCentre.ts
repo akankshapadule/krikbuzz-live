@@ -48,12 +48,18 @@ export function useMatchCentre() {
   const [token, setToken] = useState<string | null>(() => storage.getToken());
 
   const [predictions, setPredictions] = useState<PredictionRecord[]>(PREVIEW_PREDICTIONS);
+  const [predictionsLoading, setPredictionsLoading] = useState<boolean>(false);
+  const [predictionsError, setPredictionsError] = useState<string | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>(PREVIEW_LEADERBOARD);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>(PREVIEW_CHAT_MESSAGES);
   const [chatTimestamps, setChatTimestamps] = useState<number[]>([]);
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
+  const tokenRef = useRef<string | null>(token);
+  useEffect(() => {
+    tokenRef.current = token;
+  }, [token]);
 
   const selectedMatch = useMemo(
     () => matches.find((m) => m.id === selectedMatchId) ?? matches[0] ?? null,
@@ -273,7 +279,44 @@ export function useMatchCentre() {
             lastSeqRef.current = 0;
             setLastUpdatedSeq(0);
             storage.setLastSeq(matchId, 0);
-            setStreamDetail('New continuous demo match started');
+            setStreamDetail('New continuous demo match started · Prediction history preserved');
+          },
+          onPredictionLocked: (innings, over) => {
+            if (cancelled) return;
+            setPredictions((prev) =>
+              prev.map((p) =>
+                p.matchId === matchId &&
+                p.innings === innings &&
+                p.over === over &&
+                p.status === 'pending'
+                  ? { ...p, status: 'locked' }
+                  : p
+              )
+            );
+          },
+          onPredictionScored: (innings, over) => {
+            if (cancelled) return;
+            setStreamDetail(`Over ${over} (Innings ${innings}) predictions scored`);
+            const activeToken = tokenRef.current;
+            if (activeToken) {
+              void apiClient
+                .getMyPredictions(matchId, activeToken)
+                .then((res) => {
+                  if (!cancelled) {
+                    setPredictions((prev) => [
+                      ...prev.filter((p) => p.matchId !== matchId),
+                      ...res.predictions,
+                    ]);
+                  }
+                })
+                .catch((err) => {
+                  handleApiAuthError(err);
+                });
+            }
+          },
+          onLeaderboardUpdated: (updatedLeaderboard) => {
+            if (cancelled) return;
+            setLeaderboard(updatedLeaderboard);
           },
           onGapDetected: (fromSeq) => {
             if (cancelled) return;
@@ -439,9 +482,55 @@ export function useMatchCentre() {
     [dataMode]
   );
 
+  // Load authenticated user's persisted predictions in Live Mode
+  useEffect(() => {
+    if (dataMode !== 'live' || !backendAvailable || !selectedMatchId) {
+      setPredictionsLoading(false);
+      setPredictionsError(null);
+      return;
+    }
+    if (!user || !token) {
+      setPredictions((prev) => prev.filter((p) => p.matchId !== selectedMatchId));
+      setPredictionsLoading(false);
+      setPredictionsError(null);
+      return;
+    }
+
+    let cancelled = false;
+    setPredictionsLoading(true);
+    setPredictionsError(null);
+    void apiClient
+      .getMyPredictions(selectedMatchId, token)
+      .then((res) => {
+        if (cancelled) return;
+        setPredictions((prev) => [
+          ...prev.filter((p) => p.matchId !== selectedMatchId),
+          ...res.predictions,
+        ]);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        handleApiAuthError(err);
+        setPredictionsError(
+          err instanceof Error ? err.message : 'Unable to load your predictions.'
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setPredictionsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [dataMode, backendAvailable, selectedMatchId, user, token, handleApiAuthError]);
+
   const logout = useCallback(() => {
     clearAuthSession();
-  }, [clearAuthSession]);
+    if (dataMode === 'live') {
+      setPredictions([]);
+      setPredictionsError(null);
+    }
+  }, [clearAuthSession, dataMode]);
 
   const submitPrediction = useCallback(
     async (
@@ -463,11 +552,14 @@ export function useMatchCentre() {
             { innings, over, bucket },
             token
           );
-          setPredictions((prev) => [res.prediction, ...prev]);
+          setPredictions((prev) => [
+            res.prediction,
+            ...prev.filter((p) => p.id !== res.prediction.id),
+          ]);
           // Refresh real DB leaderboard
           const lbRes = await apiClient.getLeaderboard(selectedMatch.id);
           setLeaderboard(Array.isArray(lbRes) ? lbRes : lbRes.leaderboard);
-          return { ok: true, message: `Saved ${bucket} runs prediction for Over ${over}.` };
+          return { ok: true, message: `Submitted ${bucket} runs prediction for Over ${over}.` };
         } catch (err) {
           handleApiAuthError(err);
           return {
@@ -791,6 +883,8 @@ export function useMatchCentre() {
     signup,
     logout,
     predictions: matchPredictions,
+    predictionsLoading,
+    predictionsError,
     submitPrediction,
     leaderboard,
     chatMessages: matchChatMessages,

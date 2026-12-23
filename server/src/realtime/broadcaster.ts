@@ -1,8 +1,27 @@
-import type { BallEvent, MatchSummary, ScoreboardSnapshot } from '../../../src/types/contract.ts';
+import type {
+  BallEvent,
+  LeaderboardEntry,
+  MatchSummary,
+  PredictionBucket,
+  ScoreboardSnapshot,
+} from '../../../src/types/contract.ts';
+
+export interface PredictionScoredEvent {
+  matchId: string;
+  innings: 1 | 2;
+  over: number;
+  actualRuns: number;
+  actualBucket: PredictionBucket;
+  scoredCount: number;
+}
 
 export interface CommittedDeliveryPublisher {
   publishBall(ball: BallEvent, match: MatchSummary, scoreboard: ScoreboardSnapshot): void;
   publishReset?(match: MatchSummary, scoreboard: ScoreboardSnapshot): void;
+  publishPredictionSubmitted?(matchId: string, innings: 1 | 2, over: number): void;
+  publishPredictionLocked?(matchId: string, innings: 1 | 2, over: number): void;
+  publishPredictionScored?(event: PredictionScoredEvent): void;
+  publishLeaderboardUpdated?(matchId: string, leaderboard: LeaderboardEntry[]): void;
 }
 
 let activePublisher: CommittedDeliveryPublisher = {
@@ -31,4 +50,20 @@ export function publishCommittedReset(
   scoreboard: ScoreboardSnapshot
 ): void {
   activePublisher.publishReset?.(match, scoreboard);
+}
+
+export function publishPredictionSubmitted(matchId: string, innings: 1 | 2, over: number): void {
+  activePublisher.publishPredictionSubmitted?.(matchId, innings, over);
+}
+
+export function publishPredictionLocked(matchId: string, innings: 1 | 2, over: number): void {
+  activePublisher.publishPredictionLocked?.(matchId, innings, over);
+}
+
+export function publishPredictionScored(event: PredictionScoredEvent): void {
+  activePublisher.publishPredictionScored?.(event);
+}
+
+export function publishLeaderboardUpdated(matchId: string, leaderboard: LeaderboardEntry[]): void {
+  activePublisher.publishLeaderboardUpdated?.(matchId, leaderboard);
 }

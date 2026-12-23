@@ -8,6 +8,7 @@ import type {
   MatchSummary,
   PredictionBucket,
   PredictionRecord,
+  PredictionWindow,
   ReplayBallsResponse,
   SimulateBallRequest,
   SimulateBallResponse,
@@ -109,8 +110,8 @@ export const apiClient = {
     matchId: string,
     body: { innings: 1 | 2; over: number; bucket: PredictionBucket },
     token: string
-  ): Promise<{ prediction: PredictionRecord }> {
-    return requestJson<{ prediction: PredictionRecord }>(
+  ): Promise<{ prediction: PredictionRecord; window?: PredictionWindow }> {
+    return requestJson<{ prediction: PredictionRecord; window?: PredictionWindow }>(
       `/api/matches/${encodeURIComponent(matchId)}/predictions`,
       {
         method: 'POST',
@@ -120,9 +121,24 @@ export const apiClient = {
     );
   },
 
-  getLeaderboard(matchId: string): Promise<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]> {
+  getMyPredictions(
+    matchId: string,
+    token: string
+  ): Promise<{ predictions: PredictionRecord[]; window: PredictionWindow }> {
+    return requestJson<{ predictions: PredictionRecord[]; window: PredictionWindow }>(
+      `/api/matches/${encodeURIComponent(matchId)}/predictions`,
+      { token }
+    );
+  },
+
+  getLeaderboard(
+    matchId: string,
+    limit = 50,
+    offset = 0
+  ): Promise<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]> {
+    const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) }).toString();
     return requestJson<{ leaderboard: LeaderboardEntry[] } | LeaderboardEntry[]>(
-      `/api/matches/${encodeURIComponent(matchId)}/leaderboard`
+      `/api/matches/${encodeURIComponent(matchId)}/leaderboard?${qs}`
     );
   },
 

@@ -158,6 +158,8 @@ export default function App() {
     signup,
     logout,
     predictions,
+    predictionsLoading,
+    predictionsError,
     submitPrediction,
     leaderboard,
     chatMessages,
@@ -381,9 +383,14 @@ export default function App() {
                 <PredictionsView
                   match={selectedMatch}
                   state={matchState}
+                  balls={balls}
                   predictions={predictions}
                   leaderboard={leaderboard}
                   user={user}
+                  dataMode={dataMode}
+                  streamStatus={streamStatus}
+                  loading={predictionsLoading}
+                  error={predictionsError}
                   onOpenAuth={() => navigate('login')}
                   onSubmitPrediction={submitPrediction}
                 />
@@ -396,14 +403,17 @@ export default function App() {
                       Fan leaderboard
                     </h1>
                     <p className="text-sm text-slate-400 mt-0.5">
-                      Match and weekly prediction rankings · Demo standings until Phase 3
+                      {dataMode === 'live'
+                        ? 'Real-time match prediction rankings from PostgreSQL'
+                        : 'Match and weekly prediction rankings · Preview mode'}
                     </p>
                   </div>
                   <LeaderboardView
                     entries={leaderboard}
-                    weeklyEntries={PREVIEW_WEEKLY_LEADERBOARD}
+                    weeklyEntries={dataMode === 'preview' ? PREVIEW_WEEKLY_LEADERBOARD : undefined}
                     currentUserId={user?.id}
-                    showTabs
+                    showTabs={dataMode === 'preview'}
+                    mode={dataMode}
                   />
                 </div>
               )}
