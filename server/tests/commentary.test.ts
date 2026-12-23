@@ -18,9 +18,13 @@ import {
   commentaryService,
   getSafeCommentaryConfigInfo,
   hasUnsupportedCommentaryClaim,
+  selectCommentaryStrategy,
   setCommentaryClientOverride,
   type CommentaryClientLike,
 } from '../src/services/commentaryService.ts';
+import { askMatchService } from '../src/services/askMatchService.ts';
+import { geminiQuota, resetGeminiQuotaForTest } from '../src/services/geminiQuota.ts';
+import { moderateChatMessage } from '../src/services/moderationService.ts';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { matchService } from '../src/services/matchService.ts';
@@ -438,6 +442,7 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
     clearCommentaryInFlightForTest();
 
     // 2. Empty / invalid JSON
+    clearCommentaryInFlightForTest();
     setCommentaryClientOverride({
       interactions: { create: async () => ({ output_text: '{not-json' }) },
     });
@@ -449,6 +454,7 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
     expect(resBadJson.source).toBe('fallback');
 
     // 3. Hallucinated wicket on a dot ball
+    clearCommentaryInFlightForTest();
     setCommentaryClientOverride({
       interactions: {
         create: async () => ({
@@ -1346,14 +1352,17 @@ describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guar
     expect(attempts).toBe(2);
 
     // empty_output
+    clearCommentaryInFlightForTest();
     setCommentaryClientOverride({ interactions: { create: async () => ({ output_text: '' }) } });
     await commentaryService.generateForBall(makeBall({ seq: 41, id: 'ball-41' }), makeMatch(), makeScoreboard());
 
     // invalid_json
+    clearCommentaryInFlightForTest();
     setCommentaryClientOverride({ interactions: { create: async () => ({ output_text: 'not json' }) } });
     await commentaryService.generateForBall(makeBall({ seq: 42, id: 'ball-42' }), makeMatch(), makeScoreboard());
 
     // invalid_schema
+    clearCommentaryInFlightForTest();
     setCommentaryClientOverride({
       interactions: { create: async () => ({ output_text: JSON.stringify({ text: 'wrong key' }) }) },
     });
@@ -1365,4 +1374,345 @@ describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guar
     expect(joined).toContain('"failureCategory":"invalid_schema"');
   });
 });
+
+describe('Phase 11 — Gemini API Quota Optimization & Selective Commentary', () => {
+  const originalEnvSnapshot = {
+    geminiCommentaryMode: env.geminiCommentaryMode,
+    geminiCommentaryIncludeBoundaries: env.geminiCommentaryIncludeBoundaries,
+    geminiCommentarySampleRate: env.geminiCommentarySampleRate,
+    geminiCommentaryDailyLimit: env.geminiCommentaryDailyLimit,
+    geminiCommentaryPerMatchLimit: env.geminiCommentaryPerMatchLimit,
+    geminiCommentaryMinIntervalMs: env.geminiCommentaryMinIntervalMs,
+    geminiDailyBudget: env.geminiDailyBudget,
+    geminiReservedForAsk: env.geminiReservedForAsk,
+    geminiReservedForModeration: env.geminiReservedForModeration,
+  };
+
+  beforeEach(() => {
+    clearCommentaryInFlightForTest();
+    resetGeminiQuotaForTest();
+    setCommentaryClientOverride(null);
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    Object.assign(env, originalEnvSnapshot);
+    clearCommentaryInFlightForTest();
+    resetGeminiQuotaForTest();
+    setCommentaryClientOverride(null);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('loads safe Phase 11 quota env defaults and respects explicit overrides', () => {
+    const defaults = loadConfig({
+      NODE_ENV: 'test',
+      GEMINI_COMMENTARY_MODE: '',
+      GEMINI_COMMENTARY_INCLUDE_BOUNDARIES: '',
+      GEMINI_COMMENTARY_SAMPLE_RATE: '',
+      GEMINI_COMMENTARY_DAILY_LIMIT: '',
+      GEMINI_COMMENTARY_PER_MATCH_LIMIT: '',
+      GEMINI_COMMENTARY_MIN_INTERVAL_MS: '',
+      GEMINI_DAILY_BUDGET: '',
+      GEMINI_RESERVED_FOR_ASK: '',
+      GEMINI_RESERVED_FOR_MODERATION: '',
+    });
+    expect(defaults.geminiCommentaryMode).toBe('highlights');
+    expect(defaults.geminiCommentaryIncludeBoundaries).toBe(true);
+    expect(defaults.geminiCommentarySampleRate).toBe(1);
+    expect(defaults.geminiCommentaryDailyLimit).toBe(200);
+    expect(defaults.geminiCommentaryPerMatchLimit).toBe(24);
+    expect(defaults.geminiCommentaryMinIntervalMs).toBe(30000);
+    expect(defaults.geminiDailyBudget).toBe(450);
+    expect(defaults.geminiReservedForAsk).toBe(60);
+    expect(defaults.geminiReservedForModeration).toBe(60);
+
+    const custom = loadConfig({
+      NODE_ENV: 'test',
+      GEMINI_COMMENTARY_MODE: 'off',
+      GEMINI_COMMENTARY_INCLUDE_BOUNDARIES: 'false',
+      GEMINI_COMMENTARY_SAMPLE_RATE: '0.5',
+      GEMINI_COMMENTARY_DAILY_LIMIT: '120',
+      GEMINI_COMMENTARY_PER_MATCH_LIMIT: '10',
+      GEMINI_COMMENTARY_MIN_INTERVAL_MS: '60000',
+      GEMINI_DAILY_BUDGET: '300',
+      GEMINI_RESERVED_FOR_ASK: '80',
+      GEMINI_RESERVED_FOR_MODERATION: '70',
+    });
+    expect(custom.geminiCommentaryMode).toBe('off');
+    expect(custom.geminiCommentaryIncludeBoundaries).toBe(false);
+    expect(custom.geminiCommentarySampleRate).toBe(0.5);
+    expect(custom.geminiCommentaryDailyLimit).toBe(120);
+    expect(custom.geminiCommentaryPerMatchLimit).toBe(10);
+    expect(custom.geminiCommentaryMinIntervalMs).toBe(60000);
+    expect(custom.geminiDailyBudget).toBe(300);
+    expect(custom.geminiReservedForAsk).toBe(80);
+    expect(custom.geminiReservedForModeration).toBe(70);
+  });
+
+  it('selects AI commentary only for wickets, boundaries, end of overs, and major milestones in highlights mode', () => {
+    const match = makeMatch();
+
+    // Routine single mid-over -> deterministic fallback
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ ballInOver: 2, runsOffBat: 1, totalRuns: 1, isLegal: true }),
+        match,
+        makeScoreboard({ totalRuns: 12, legalBalls: 8 })
+      )
+    ).toEqual({ useAi: false, reason: 'routine_delivery' });
+
+    // Routine dot ball mid-over -> deterministic fallback
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ ballInOver: 3, runsOffBat: 0, totalRuns: 0, isLegal: true }),
+        match,
+        makeScoreboard({ totalRuns: 12, legalBalls: 9 })
+      )
+    ).toEqual({ useAi: false, reason: 'routine_delivery' });
+
+    // Wicket -> AI
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ ballInOver: 4, isWicket: true, wicketType: 'bowled', runsOffBat: 0, totalRuns: 0 }),
+        match,
+        makeScoreboard({ totalRuns: 12, legalBalls: 10 })
+      )
+    ).toEqual({ useAi: true, reason: 'wicket' });
+
+    // Six / Four -> AI when includeBoundaries is true, skipped when false
+    const fourBall = makeBall({ ballInOver: 2, runsOffBat: 4, totalRuns: 4, isBoundaryFour: true });
+    expect(
+      selectCommentaryStrategy(fourBall, match, makeScoreboard({ totalRuns: 16, legalBalls: 8 }), {
+        includeBoundaries: true,
+      })
+    ).toEqual({ useAi: true, reason: 'boundary_four' });
+    expect(
+      selectCommentaryStrategy(fourBall, match, makeScoreboard({ totalRuns: 16, legalBalls: 8 }), {
+        includeBoundaries: false,
+      })
+    ).toEqual({ useAi: false, reason: 'routine_delivery' });
+
+    // End of over -> AI
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ ballInOver: 6, isLegal: true, runsOffBat: 1, totalRuns: 1 }),
+        match,
+        makeScoreboard({ totalRuns: 18, legalBalls: 12 })
+      )
+    ).toEqual({ useAi: true, reason: 'end_of_over' });
+
+    // Team 50 milestone -> AI
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ ballInOver: 3, isLegal: true, runsOffBat: 2, totalRuns: 2 }),
+        match,
+        makeScoreboard({ totalRuns: 51, legalBalls: 33 })
+      )
+    ).toEqual({ useAi: true, reason: 'milestone_team_50' });
+
+    // Match result milestone -> AI
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ ballInOver: 2, isLegal: true, runsOffBat: 1, totalRuns: 1 }),
+        match,
+        makeScoreboard({ status: 'completed', resultText: 'India won by 4 wickets' })
+      )
+    ).toEqual({ useAi: true, reason: 'milestone_match_result' });
+
+    // Mode 'off' or sampleRate 0 -> never call AI
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ isWicket: true }),
+        match,
+        makeScoreboard(),
+        { mode: 'off' }
+      )
+    ).toEqual({ useAi: false, reason: 'mode_off' });
+    expect(
+      selectCommentaryStrategy(
+        makeBall({ isWicket: true }),
+        match,
+        makeScoreboard(),
+        { sampleRate: 0 }
+      )
+    ).toEqual({ useAi: false, reason: 'sample_skipped' });
+  });
+
+  it('skips Gemini for routine deliveries, enforces min interval & per-match cap, and resets per-match budget on rollover (seq=1)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T16:00:00.000Z'));
+
+    env.geminiCommentaryMode = 'highlights';
+    env.geminiCommentaryMinIntervalMs = 30_000;
+    env.geminiCommentaryPerMatchLimit = 2;
+    env.geminiCommentaryDailyLimit = 10;
+
+    const createSpy = vi.fn(async () => ({
+      output_text: JSON.stringify({
+        commentary: 'WICKET! P. Cummins dismisses R. Sharma, IND 18/1.',
+      }),
+    }));
+    setCommentaryClientOverride({ interactions: { create: createSpy } });
+
+    vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockImplementation(async (_m, seq) =>
+      makeBall({ seq, id: `ball-${seq}`, over: seq === 1 ? 0 : 1 })
+    );
+    vi.spyOn(ballRepository, 'updateCommentary').mockResolvedValue();
+    vi.spyOn(commentaryRepository, 'insertIfAbsent').mockImplementation(async (input) => ({
+      record: {
+        id: `comm-${input.ballSeq}`,
+        matchId: input.matchId,
+        ballSeq: input.ballSeq,
+        innings: input.innings,
+        overNumber: input.overNumber,
+        contextLabel: input.contextLabel,
+        commentary: input.commentary,
+        source: input.source,
+        createdAt: new Date().toISOString(),
+      },
+      inserted: true,
+    }));
+
+    // 1. Routine mid-over single -> deterministic fallback, 0 Gemini calls
+    const routine = await commentaryService.generateForBall(
+      makeBall({ seq: 5, id: 'ball-5', ballInOver: 2, runsOffBat: 1, totalRuns: 1 }),
+      makeMatch(),
+      makeScoreboard({ totalRuns: 10, legalBalls: 8 })
+    );
+    expect(routine.source).toBe('fallback');
+    expect(createSpy).toHaveBeenCalledTimes(0);
+
+    // 2. Wicket #1 -> Gemini called (match count = 1)
+    const w1 = await commentaryService.generateForBall(
+      makeBall({ seq: 6, id: 'ball-6', ballInOver: 3, isWicket: true, wicketType: 'bowled', runsOffBat: 0, totalRuns: 0 }),
+      makeMatch(),
+      makeScoreboard({ totalRuns: 18, legalBalls: 9 })
+    );
+    expect(w1.source).toBe('ai');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Wicket #2 only 5s later -> throttled by min interval (fallback, still 1 Gemini call)
+    await vi.advanceTimersByTimeAsync(5_000);
+    const throttled = await commentaryService.generateForBall(
+      makeBall({ seq: 7, id: 'ball-7', ballInOver: 4, isWicket: true, wicketType: 'caught', runsOffBat: 0, totalRuns: 0 }),
+      makeMatch(),
+      makeScoreboard({ totalRuns: 18, legalBalls: 10 })
+    );
+    expect(throttled.source).toBe('fallback');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Advance 30s -> Wicket #3 calls Gemini (match count = 2, hits per-match limit)
+    await vi.advanceTimersByTimeAsync(30_000);
+    const w3 = await commentaryService.generateForBall(
+      makeBall({ seq: 8, id: 'ball-8', ballInOver: 5, isWicket: true, wicketType: 'lbw', runsOffBat: 0, totalRuns: 0 }),
+      makeMatch(),
+      makeScoreboard({ totalRuns: 18, legalBalls: 11 })
+    );
+    expect(w3.source).toBe('ai');
+    expect(createSpy).toHaveBeenCalledTimes(2);
+
+    // 5. Advance 60s -> Wicket #4 still blocked by per-match cap of 2
+    await vi.advanceTimersByTimeAsync(60_000);
+    const capped = await commentaryService.generateForBall(
+      makeBall({ seq: 9, id: 'ball-9', ballInOver: 6, isWicket: true, wicketType: 'bowled', runsOffBat: 0, totalRuns: 0 }),
+      makeMatch(),
+      makeScoreboard({ totalRuns: 18, legalBalls: 12 })
+    );
+    expect(capped.source).toBe('fallback');
+    expect(createSpy).toHaveBeenCalledTimes(2);
+
+    // 6. Match rollover at seq=1 resets per-match budget (still under daily limit of 10)
+    await vi.advanceTimersByTimeAsync(30_000);
+    const rollover = await commentaryService.generateForBall(
+      makeBall({ seq: 1, id: 'ball-1', over: 0, ballInOver: 1, isWicket: true, wicketType: 'bowled', runsOffBat: 0, totalRuns: 0 }),
+      makeMatch(),
+      makeScoreboard({ totalRuns: 18, legalBalls: 1 })
+    );
+    expect(rollover.source).toBe('ai');
+    expect(createSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('protects reserved Ask the Match and Moderation quota headroom from commentary starvation and shares daily 429 cooldowns', async () => {
+    env.geminiDailyBudget = 5;
+    env.geminiReservedForAsk = 2;
+    env.geminiReservedForModeration = 2;
+    env.geminiCommentaryDailyLimit = 10;
+    env.geminiCommentaryPerMatchLimit = 10;
+    env.geminiCommentaryMinIntervalMs = 0;
+
+    // Commentary can only spend 1 request (5 total - 2 ask reserve - 2 moderation reserve)
+    expect(geminiQuota.canCall('commentary', { matchId: 'demo' }).allowed).toBe(true);
+    geminiQuota.recordAttempt('commentary', { matchId: 'demo' });
+    const commBlocked = geminiQuota.canCall('commentary', { matchId: 'demo' });
+    expect(commBlocked.allowed).toBe(false);
+    expect(commBlocked.reason).toBe('commentary_reserved_headroom');
+
+    // Ask the Match and Moderation are NOT starved
+    expect(geminiQuota.canCall('ask').allowed).toBe(true);
+    expect(geminiQuota.canCall('moderation').allowed).toBe(true);
+
+    // When Ask hits daily 429 quota exhaustion, it does NOT retry secondary model and activates shared cooldown
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    vi.spyOn(ballRepository, 'listAllForMatch').mockResolvedValue([makeBall({ seq: 1 })]);
+    const askCreate = vi.fn(async () => {
+      throw Object.assign(
+        new Error('429 limit: 500 requests per day on Free Tier. Please retry in 10h.'),
+        { status: 429 }
+      );
+    });
+    const askRes = await askMatchService.answerQuestion('demo', 'Where is this match being played?', {
+      client: { interactions: { create: askCreate } },
+      model: 'gemini-3.5-flash-lite',
+      fallbackModel: 'gemini-helium',
+      timeoutMs: 5000,
+    });
+    expect(askRes.source).toBe('deterministic');
+    expect(askCreate).toHaveBeenCalledTimes(1);
+    expect(geminiQuota.getSnapshot().cooldownActive).toBe(true);
+    expect(geminiQuota.getSnapshot().cooldownCategory).toBe('quota_exhausted');
+
+    // Moderation immediately respects shared cooldown (0 Gemini calls) and still fails closed with 503
+    const modCreate = vi.fn(async () => ({
+      output_text: JSON.stringify({ allowed: true, category: 'safe' }),
+    }));
+    await expect(
+      moderateChatMessage('Great shot!', { client: { interactions: { create: modCreate } } })
+    ).rejects.toMatchObject({ statusCode: 503, code: 'MODERATION_UNAVAILABLE' });
+    expect(modCreate).toHaveBeenCalledTimes(0);
+
+    // Commentary also skips Gemini during shared cooldown
+    const commCreate = vi.fn(async () => ({
+      output_text: JSON.stringify({ commentary: 'Single taken off P. Cummins.' }),
+    }));
+    setCommentaryClientOverride({ interactions: { create: commCreate } });
+    vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockResolvedValue(makeBall({ seq: 12 }));
+    vi.spyOn(ballRepository, 'updateCommentary').mockResolvedValue();
+    vi.spyOn(commentaryRepository, 'insertIfAbsent').mockImplementation(async (input) => ({
+      record: {
+        id: 'comm-cooldown',
+        matchId: input.matchId,
+        ballSeq: input.ballSeq,
+        innings: input.innings,
+        overNumber: input.overNumber,
+        contextLabel: input.contextLabel,
+        commentary: input.commentary,
+        source: input.source,
+        createdAt: new Date().toISOString(),
+      },
+      inserted: true,
+    }));
+
+    const commRes = await commentaryService.generateForBall(
+      makeBall({ seq: 12, isWicket: true, wicketType: 'bowled', runsOffBat: 0, totalRuns: 0 }),
+      makeMatch(),
+      makeScoreboard()
+    );
+    expect(commRes.source).toBe('fallback');
+    expect(commCreate).toHaveBeenCalledTimes(0);
+  });
+});
+
 

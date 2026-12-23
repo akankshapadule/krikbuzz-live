@@ -47,6 +47,39 @@ const EnvSchema = z.object({
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.string().trim().min(1).max(64).optional()
   ),
+  GEMINI_COMMENTARY_MODE: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : typeof v === 'string' ? v.trim().toLowerCase() : v),
+    z.enum(['highlights', 'all', 'off']).default('highlights')
+  ),
+  GEMINI_COMMENTARY_INCLUDE_BOUNDARIES: z.string().trim().optional(),
+  GEMINI_COMMENTARY_SAMPLE_RATE: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().min(0).max(1).default(1)
+  ),
+  GEMINI_COMMENTARY_DAILY_LIMIT: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(0).max(100000).default(200)
+  ),
+  GEMINI_COMMENTARY_PER_MATCH_LIMIT: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(0).max(1000).default(24)
+  ),
+  GEMINI_COMMENTARY_MIN_INTERVAL_MS: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(0).max(3600000).default(30000)
+  ),
+  GEMINI_DAILY_BUDGET: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(0).max(200000).default(450)
+  ),
+  GEMINI_RESERVED_FOR_ASK: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(0).max(100000).default(60)
+  ),
+  GEMINI_RESERVED_FOR_MODERATION: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(0).max(100000).default(60)
+  ),
 });
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
@@ -80,6 +113,15 @@ export interface AppConfig {
   geminiCommentaryModel: string;
   geminiCommentaryTimeoutMs: number;
   geminiCommentaryMatchId: string;
+  geminiCommentaryMode: 'highlights' | 'all' | 'off';
+  geminiCommentaryIncludeBoundaries: boolean;
+  geminiCommentarySampleRate: number;
+  geminiCommentaryDailyLimit: number;
+  geminiCommentaryPerMatchLimit: number;
+  geminiCommentaryMinIntervalMs: number;
+  geminiDailyBudget: number;
+  geminiReservedForAsk: number;
+  geminiReservedForModeration: number;
   isProduction: boolean;
 }
 
@@ -148,6 +190,16 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     geminiCommentaryModel: raw.GEMINI_COMMENTARY_MODEL,
     geminiCommentaryTimeoutMs: raw.GEMINI_COMMENTARY_TIMEOUT_MS,
     geminiCommentaryMatchId: raw.GEMINI_COMMENTARY_MATCH_ID ?? raw.AUTO_SIMULATE_MATCH_ID,
+    geminiCommentaryMode: raw.GEMINI_COMMENTARY_MODE,
+    geminiCommentaryIncludeBoundaries:
+      parseOptionalBoolean(raw.GEMINI_COMMENTARY_INCLUDE_BOUNDARIES) ?? true,
+    geminiCommentarySampleRate: raw.GEMINI_COMMENTARY_SAMPLE_RATE,
+    geminiCommentaryDailyLimit: raw.GEMINI_COMMENTARY_DAILY_LIMIT,
+    geminiCommentaryPerMatchLimit: raw.GEMINI_COMMENTARY_PER_MATCH_LIMIT,
+    geminiCommentaryMinIntervalMs: raw.GEMINI_COMMENTARY_MIN_INTERVAL_MS,
+    geminiDailyBudget: raw.GEMINI_DAILY_BUDGET,
+    geminiReservedForAsk: raw.GEMINI_RESERVED_FOR_ASK,
+    geminiReservedForModeration: raw.GEMINI_RESERVED_FOR_MODERATION,
     isProduction,
   };
 }

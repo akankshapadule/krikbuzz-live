@@ -9,6 +9,11 @@ import type {
 import { env } from '../config/env.ts';
 import { ballRepository } from '../repositories/ballRepository.ts';
 import { getGeminiClient, isGeminiConfigured } from './geminiClient.ts';
+import {
+  geminiQuota,
+  isDailyQuotaExhaustedError,
+  parseGeminiRetryAfterMs,
+} from './geminiQuota.ts';
 import { matchService } from './matchService.ts';
 import { getFallbackModerationModel } from './moderationService.ts';
 
@@ -213,6 +218,7 @@ class AskTimeoutError extends Error {
 }
 
 function isRetryableAskError(err: unknown): boolean {
+  if (isDailyQuotaExhaustedError(err)) return false;
   if (err instanceof AskTimeoutError) return true;
   if (!err || typeof err !== 'object') return false;
   const status =
@@ -974,6 +980,24 @@ export const askMatchService = {
       return fallback;
     }
 
+    const askQuota = geminiQuota.canCall('ask');
+    if (!askQuota.allowed) {
+      const fallback = buildDeterministicAnswer(context, trimmedQuestion);
+      console.info(
+        '[ask:timing]',
+        JSON.stringify({
+          reqId,
+          matchId,
+          source: fallback.source,
+          reason: askQuota.reason ?? 'quota_blocked',
+          ballCount: balls.length,
+          grounded: fallback.grounded,
+          totalMs: Math.round(performance.now() - startedAt),
+        })
+      );
+      return fallback;
+    }
+
     const client = activeClient ?? (getGeminiClient(apiKey, timeoutMs) as unknown as AskClientLike);
     const primaryModel = options.model ?? env.geminiAskModel;
     const fallbackModel =
@@ -1007,6 +1031,7 @@ export const askMatchService = {
         i === 0 ? Math.min(primaryTimeoutMs, remainingBudgetMs) : remainingBudgetMs;
 
       try {
+        geminiQuota.recordAttempt('ask');
         const parsed = await runSingleGeminiAskAttempt(
           client,
           model,
@@ -1024,6 +1049,7 @@ export const askMatchService = {
           break;
         }
 
+        geminiQuota.recordSuccess();
         const totalMs = Math.round(performance.now() - startedAt);
         console.info(
           '[ask:timing]',
@@ -1049,8 +1075,22 @@ export const askMatchService = {
           generatedAt: new Date().toISOString(),
         };
       } catch (err) {
-        fallbackReason = err instanceof AskTimeoutError ? 'timeout' : 'provider_error';
         const msg = err instanceof Error ? err.message : 'Unknown error';
+        if (isDailyQuotaExhaustedError(err)) {
+          fallbackReason = 'quota_exhausted';
+          geminiQuota.recordQuotaError(
+            'ask',
+            'quota_exhausted',
+            msg,
+            parseGeminiRetryAfterMs(msg)
+          );
+          console.warn(
+            `[ask] Gemini daily quota exhausted (reqId=${reqId}, model=${model}, attempt=${i + 1})`
+          );
+          break;
+        }
+
+        fallbackReason = err instanceof AskTimeoutError ? 'timeout' : 'provider_error';
         console.warn(
           `[ask] Gemini attempt failed (reqId=${reqId}, model=${model}, attempt=${i + 1}):`,
           msg.slice(0, 200)

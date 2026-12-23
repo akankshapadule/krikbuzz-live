@@ -2,6 +2,11 @@ import { env } from '../config/env.ts';
 import type { ChatModerationInfo } from '../../../src/types/contract.ts';
 import { ServiceUnavailableError } from '../utils/errors.ts';
 import { getGeminiClient, isGeminiConfigured } from './geminiClient.ts';
+import {
+  geminiQuota,
+  isDailyQuotaExhaustedError,
+  parseGeminiRetryAfterMs,
+} from './geminiQuota.ts';
 
 export type ModerationCategory =
   | 'safe'
@@ -241,6 +246,7 @@ class ModerationTimeoutError extends Error {
 }
 
 function isRetryableProviderError(err: unknown): boolean {
+  if (isDailyQuotaExhaustedError(err)) return false;
   if (err instanceof ModerationTimeoutError) return true;
   if (!err || typeof err !== 'object') return false;
 
@@ -347,6 +353,17 @@ export async function moderateChatMessage(
     };
   }
 
+  const modQuota = geminiQuota.canCall('moderation');
+  if (!modQuota.allowed) {
+    console.warn(
+      `[moderation] Skipped Gemini call due to shared quota/cooldown (reason=${modQuota.reason ?? 'unknown'})`
+    );
+    throw new ServiceUnavailableError(
+      'Chat moderation is temporarily unavailable. Please try again in a moment.',
+      'MODERATION_UNAVAILABLE'
+    );
+  }
+
   const client =
     activeClient ?? (getGeminiClient(apiKey, timeoutMs) as unknown as ModerationClientLike);
   const primaryModel = options.model ?? env.geminiModerationModel;
@@ -382,7 +399,9 @@ export async function moderateChatMessage(
       i === 0 ? Math.min(primaryTimeoutMs, remainingBudgetMs) : remainingBudgetMs;
 
     try {
+      geminiQuota.recordAttempt('moderation');
       const parsed = await runSingleGeminiAttempt(client, model, text, attemptTimeoutMs);
+      geminiQuota.recordSuccess();
       const durationMs = Math.round(performance.now() - overallStart);
       if (i > 0) {
         console.info(
@@ -400,6 +419,19 @@ export async function moderateChatMessage(
       lastErr = err;
       const attemptElapsedMs = Math.round(performance.now() - overallStart);
       const remainingAfterFail = timeoutMs - attemptElapsedMs;
+      if (isDailyQuotaExhaustedError(err)) {
+        const msg = err instanceof Error ? err.message : 'Daily quota exhausted';
+        geminiQuota.recordQuotaError(
+          'moderation',
+          'quota_exhausted',
+          msg,
+          parseGeminiRetryAfterMs(msg)
+        );
+        console.warn(
+          `[moderation] Gemini daily quota exhausted (model=${model}, attempt=${i + 1}, elapsedMs=${attemptElapsedMs})`
+        );
+        break;
+      }
       if (err instanceof ModerationTimeoutError) {
         timedOut = true;
         console.warn(
