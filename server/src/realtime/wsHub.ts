@@ -162,8 +162,16 @@ export function attachMatchWebSocketHub(
           return;
         }
 
+        let effectiveSinceSeq = sinceSeq;
+        const currentMaxSeq = await ballRepository.getMaxSeq(matchId);
+        let rolledOver = false;
+        if (sinceSeq > currentMaxSeq) {
+          effectiveSinceSeq = 0;
+          rolledOver = true;
+        }
+
         const replayed: BallEvent[] = [];
-        let cursor = sinceSeq;
+        let cursor = effectiveSinceSeq;
         while (true) {
           const batch = await ballRepository.listSince(matchId, cursor, REPLAY_BATCH_SIZE);
           if (batch.length === 0) break;
@@ -177,14 +185,29 @@ export function attachMatchWebSocketHub(
           return;
         }
 
+        const latestMatch = (await matchRepository.findById(matchId)) ?? match;
+        const snapshotBalls =
+          effectiveSinceSeq === 0 ? replayed : await ballRepository.listAllForMatch(matchId);
+        const currentScoreboard = buildScoreboardSnapshot(latestMatch, snapshotBalls);
+
+        if (rolledOver) {
+          safeSend(socket, {
+            type: 'match_reset',
+            matchId,
+            match: latestMatch,
+            scoreboard: buildScoreboardSnapshot(latestMatch, []),
+          });
+          client.lastSentSeq = 0;
+        }
+
         safeSend(socket, {
           type: 'replay_start',
           matchId,
-          fromSeq: sinceSeq,
+          fromSeq: effectiveSinceSeq,
           count: replayed.length,
         });
 
-        let maxReplaySeq = sinceSeq;
+        let maxReplaySeq = effectiveSinceSeq;
         for (const ball of replayed) {
           if (ball.seq > maxReplaySeq) {
             safeSend(socket, ball);
@@ -201,14 +224,11 @@ export function attachMatchWebSocketHub(
         client.lastSentSeq = maxReplaySeq;
 
         // Flush authoritative current state summary for matches with no new balls or status updates
-        const snapshotBalls =
-          sinceSeq === 0 ? replayed : await ballRepository.listAllForMatch(matchId);
-        const latestMatch = (await matchRepository.findById(matchId)) ?? match;
         safeSend(socket, {
           type: 'match_state',
           matchId,
           match: latestMatch,
-          scoreboard: buildScoreboardSnapshot(latestMatch, snapshotBalls),
+          scoreboard: currentScoreboard,
         });
 
         // Flush any live deliveries committed while replay was running (strictly ascending, deduped)
@@ -272,8 +292,29 @@ export function attachMatchWebSocketHub(
     }
   };
 
+  const publishReset = (match: MatchSummary, scoreboard: ScoreboardSnapshot) => {
+    const set = rooms.get(match.id);
+    if (!set || set.size === 0) return;
+
+    for (const client of set) {
+      if (client.socket.readyState !== WebSocket.OPEN) {
+        removeClient(client);
+        continue;
+      }
+      client.liveQueue = [];
+      client.lastSentSeq = 0;
+      safeSend(client.socket, {
+        type: 'match_reset',
+        matchId: match.id,
+        match,
+        scoreboard,
+      });
+    }
+  };
+
   return {
     publishBall,
+    publishReset,
     getSubscriberCount(matchId?: string): number {
       if (matchId) return rooms.get(matchId)?.size ?? 0;
       let total = 0;

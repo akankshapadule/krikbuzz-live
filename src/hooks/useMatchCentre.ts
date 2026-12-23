@@ -258,6 +258,23 @@ export function useMatchCentre() {
                 : [...prev, updatedMatch];
             });
           },
+          onMatchReset: (resetMatch) => {
+            if (cancelled) return;
+            setBallsByMatch((prev) => ({
+              ...prev,
+              [matchId]: [],
+            }));
+            setMatches((prev) => {
+              const exists = prev.some((m) => m.id === resetMatch.id);
+              return exists
+                ? prev.map((m) => (m.id === resetMatch.id ? resetMatch : m))
+                : [...prev, resetMatch];
+            });
+            lastSeqRef.current = 0;
+            setLastUpdatedSeq(0);
+            storage.setLastSeq(matchId, 0);
+            setStreamDetail('New continuous demo match started');
+          },
           onGapDetected: (fromSeq) => {
             if (cancelled) return;
             void apiClient

@@ -12,6 +12,7 @@ export interface MatchSocketOptions {
   getLastSeq: () => number;
   onBalls: (balls: BallEvent[]) => void;
   onMatchState?: (match: MatchSummary, scoreboard: ScoreboardSnapshot) => void;
+  onMatchReset?: (match: MatchSummary, scoreboard: ScoreboardSnapshot) => void;
   onGapDetected?: (fromSeq: number) => void;
   onChat?: (message: ChatMessage) => void;
   onPredictionScored?: (innings: 1 | 2, over: number) => void;
@@ -173,6 +174,14 @@ export class MatchStreamClient {
 
       this.highestSeqSeen = message.seq;
       this.options.onBalls([message]);
+      return;
+    }
+
+    if (message.type === 'match_reset') {
+      this.isReplaying = false;
+      this.replayBuffer = [];
+      this.highestSeqSeen = 0;
+      this.options.onMatchReset?.(message.match, message.scoreboard);
       return;
     }
 

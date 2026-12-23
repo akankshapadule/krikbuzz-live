@@ -14,7 +14,20 @@ const EnvSchema = z.object({
   BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(12),
   CLIENT_ORIGIN: z.string().trim().default('http://localhost:3000'),
   ADMIN_BOOTSTRAP_SECRET: z.string().trim().optional().default(''),
+  AUTO_SIMULATE_ENABLED: z.string().trim().optional(),
+  AUTO_SIMULATE_MATCH_ID: z.string().trim().min(1).max(64).default('demo'),
+  AUTO_SIMULATE_INTERVAL_MS: z.coerce.number().int().min(250).max(60000).default(3000),
+  AUTO_SIMULATE_LOOP_ON_COMPLETE: z.string().trim().optional(),
 });
+
+function parseOptionalBoolean(value: string | undefined): boolean | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  return undefined;
+}
 
 export interface AppConfig {
   nodeEnv: 'development' | 'test' | 'production';
@@ -26,6 +39,10 @@ export interface AppConfig {
   bcryptRounds: number;
   clientOrigins: string[];
   adminBootstrapSecret: string;
+  autoSimulateEnabled: boolean;
+  autoSimulateMatchId: string;
+  autoSimulateIntervalMs: number;
+  autoSimulateLoopOnComplete: boolean;
   isProduction: boolean;
 }
 
@@ -65,6 +82,13 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     .map((o) => o.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
+  // Automatically enable continuous demo simulation in production unless explicitly disabled.
+  // Remains OFF by default in development and test so tests/previews never mutate data accidentally.
+  const explicitAutoSim = parseOptionalBoolean(raw.AUTO_SIMULATE_ENABLED);
+  const autoSimulateEnabled = explicitAutoSim ?? isProduction;
+  const explicitLoop = parseOptionalBoolean(raw.AUTO_SIMULATE_LOOP_ON_COMPLETE);
+  const autoSimulateLoopOnComplete = explicitLoop ?? true;
+
   return {
     nodeEnv: raw.NODE_ENV,
     port: raw.PORT,
@@ -75,6 +99,10 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     bcryptRounds: raw.BCRYPT_ROUNDS,
     clientOrigins,
     adminBootstrapSecret: raw.ADMIN_BOOTSTRAP_SECRET,
+    autoSimulateEnabled,
+    autoSimulateMatchId: raw.AUTO_SIMULATE_MATCH_ID,
+    autoSimulateIntervalMs: raw.AUTO_SIMULATE_INTERVAL_MS,
+    autoSimulateLoopOnComplete,
     isProduction,
   };
 }

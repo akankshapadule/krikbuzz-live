@@ -111,6 +111,19 @@ export const matchRepository = {
     return result.rows[0] ? toMatchSummary(result.rows[0], 0) : null;
   },
 
+  /**
+   * Transaction-scoped advisory lock (`pg_try_advisory_xact_lock`) preventing concurrent
+   * auto-simulator ticks across multiple backend instances. Automatically released on
+   * COMMIT/ROLLBACK and safe with both Supabase Session Pooler and Transaction Pooler.
+   */
+  async tryAcquireSimulatorLock(client: PoolClient, lockKey: number): Promise<boolean> {
+    const result = await client.query<{ acquired: boolean }>(
+      `SELECT pg_try_advisory_xact_lock($1) AS acquired`,
+      [lockKey]
+    );
+    return Boolean(result.rows[0]?.acquired);
+  },
+
   async updateState(
     client: PoolClient,
     matchId: string,

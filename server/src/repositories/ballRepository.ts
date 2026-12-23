@@ -93,6 +93,16 @@ export const ballRepository = {
     return result.rows.map(toBallEvent);
   },
 
+  async getMaxSeq(matchId: string): Promise<number> {
+    const result = await query<{ max_seq: string | number }>(
+      `SELECT COALESCE(MAX(seq), 0) AS max_seq
+       FROM balls
+       WHERE match_id = $1`,
+      [matchId]
+    );
+    return Number(result.rows[0].max_seq);
+  },
+
   async getNextSeq(client: PoolClient, matchId: string): Promise<number> {
     const result = await client.query<{ next_seq: string | number }>(
       `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq
@@ -101,6 +111,27 @@ export const ballRepository = {
       [matchId]
     );
     return Number(result.rows[0].next_seq);
+  },
+
+  async getLatestBallTimestampWithClient(
+    client: PoolClient,
+    matchId: string
+  ): Promise<Date | null> {
+    const result = await client.query<{ created_at: Date | string }>(
+      `SELECT created_at
+       FROM balls
+       WHERE match_id = $1
+       ORDER BY seq DESC
+       LIMIT 1`,
+      [matchId]
+    );
+    if (!result.rows[0]) return null;
+    const raw = result.rows[0].created_at;
+    return raw instanceof Date ? raw : new Date(raw);
+  },
+
+  async deleteAllForMatchWithClient(client: PoolClient, matchId: string): Promise<void> {
+    await client.query(`DELETE FROM balls WHERE match_id = $1`, [matchId]);
   },
 
   async insertWithClient(client: PoolClient, ball: GeneratedBallInsert): Promise<BallEvent> {

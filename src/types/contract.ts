@@ -192,6 +192,7 @@ export interface MatchDetailResponse {
 export type WebSocketInboundMessage =
   | BallEvent
   | { type: 'match_state'; matchId: string; match: MatchSummary; scoreboard: ScoreboardSnapshot }
+  | { type: 'match_reset'; matchId: string; match: MatchSummary; scoreboard: ScoreboardSnapshot }
   | { type: 'replay_start'; matchId: string; fromSeq: number; count: number }
   | { type: 'replay_end'; matchId: string; lastSeq: number }
   | { type: 'chat'; message: ChatMessage }

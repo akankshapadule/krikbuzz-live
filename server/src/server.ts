@@ -9,11 +9,19 @@ import {
 import { env } from './config/env.ts';
 import { setDeliveryPublisher } from './realtime/broadcaster.ts';
 import { attachMatchWebSocketHub } from './realtime/wsHub.ts';
+import { getAutoSimulator } from './services/autoSimulator.ts';
 
 const app = createApp();
 const server = http.createServer(app);
 const wsHub = attachMatchWebSocketHub(server, env.clientOrigins);
 setDeliveryPublisher(wsHub);
+
+const autoSimulator = getAutoSimulator({
+  enabled: env.autoSimulateEnabled,
+  matchId: env.autoSimulateMatchId,
+  intervalMs: env.autoSimulateIntervalMs,
+  loopOnComplete: env.autoSimulateLoopOnComplete,
+});
 
 const HOST = '0.0.0.0';
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -28,6 +36,15 @@ server.listen(env.port, HOST, () => {
     );
     return;
   }
+
+  if (env.autoSimulateEnabled) {
+    autoSimulator.start();
+  } else {
+    console.log(
+      `[auto-sim] Disabled in ${env.nodeEnv} (set AUTO_SIMULATE_ENABLED=true to run locally).`
+    );
+  }
+
   void checkDatabaseHealth('startup').then((result) => {
     if (result.connected) {
       console.log('[db] PostgreSQL connected successfully (startup).');
@@ -49,13 +66,22 @@ let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[server] Received ${signal}. Closing WebSocket hub, HTTP server, and PostgreSQL pool...`);
+  console.log(`[server] Received ${signal}. Closing auto-simulator, WebSocket hub, HTTP server, and PostgreSQL pool...`);
 
   const forceExitTimer = setTimeout(() => {
     console.error('[server] Graceful shutdown timed out; forcing exit.');
     process.exit(1);
   }, SHUTDOWN_TIMEOUT_MS);
   forceExitTimer.unref();
+
+  try {
+    await autoSimulator.stop();
+  } catch (simErr) {
+    console.error(
+      '[server] Error stopping auto-simulator:',
+      simErr instanceof Error ? simErr.message : 'Unknown error'
+    );
+  }
 
   try {
     await wsHub.close();

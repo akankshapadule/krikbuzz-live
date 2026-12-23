@@ -54,6 +54,10 @@ Configure these as server-side secrets/environment variables in **Render** or **
 | `JWT_EXPIRES_IN` | Optional | Defaults to `1d`. |
 | `BCRYPT_ROUNDS` | Optional | Defaults to `12` (valid range `4`–`15`). |
 | `DATABASE_SSL_CA` | Optional | Leave empty unless TLS verification requires a custom CA PEM certificate. |
+| `AUTO_SIMULATE_ENABLED` | Optional | Defaults to `true` in `production`, `false` in `development`/`test`. Set `false` to pause continuous `demo` simulation. |
+| `AUTO_SIMULATE_MATCH_ID` | Optional | Defaults to `demo`. |
+| `AUTO_SIMULATE_INTERVAL_MS` | Optional | Defaults to `3000` (ms between deliveries). |
+| `AUTO_SIMULATE_LOOP_ON_COMPLETE` | Optional | Defaults to `true` (resets and restarts `demo` automatically after completion). |
 
 ---
 

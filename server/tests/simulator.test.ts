@@ -342,6 +342,9 @@ describe('Phase 3 WebSocket Replay Hub & Frontend Client', () => {
     vi.spyOn(ballRepository, 'listSince').mockImplementation(async (_id, since) =>
       storedBalls.filter((b) => b.seq > since).sort((a, b) => a.seq - b.seq)
     );
+    vi.spyOn(ballRepository, 'getMaxSeq').mockImplementation(async () =>
+      storedBalls.reduce((max, b) => Math.max(max, b.seq), 0)
+    );
     vi.spyOn(ballRepository, 'listAllForMatch').mockResolvedValue(storedBalls);
 
     server = http.createServer();
