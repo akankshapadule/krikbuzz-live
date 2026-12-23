@@ -25,6 +25,8 @@ export interface ChatTimingData {
   moderationMs?: number;
   moderationMode?: 'gemini' | 'fallback_rules';
   moderationModel?: string;
+  moderationAttempts?: number;
+  moderationFallbackUsed?: boolean;
   moderationAllowed?: boolean;
   dbInsertMs?: number;
   wsBroadcastMs?: number;
@@ -179,6 +181,10 @@ export const chatService = {
         timings.moderationMs = moderation.durationMs ?? Math.round(performance.now() - modStart);
         timings.moderationMode = moderation.provider;
         if (moderation.model) timings.moderationModel = moderation.model;
+        if (moderation.attempts !== undefined) timings.moderationAttempts = moderation.attempts;
+        if (moderation.fallbackUsed !== undefined) {
+          timings.moderationFallbackUsed = moderation.fallbackUsed;
+        }
         timings.moderationAllowed = moderation.allowed;
       }
       if (!moderation.allowed) {

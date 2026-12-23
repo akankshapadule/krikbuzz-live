@@ -19,6 +19,8 @@ export interface ModerationResult {
   provider: 'gemini' | 'fallback_rules';
   model?: string;
   durationMs?: number;
+  attempts?: number;
+  fallbackUsed?: boolean;
 }
 
 export interface ModerationClientLike {
@@ -66,7 +68,6 @@ const MODERATION_JSON_SCHEMA = {
         'spam',
       ],
     },
-    reason: { type: 'string' },
   },
   required: ['allowed', 'category'],
 };
@@ -202,45 +203,74 @@ export function setModerationClientOverride(client: ModerationClientLike | null)
   customClientForTest = client;
 }
 
+const PRIMARY_FAST_MODEL = 'gemini-3.5-flash-lite';
+const SECONDARY_AI_MODEL = 'gemini-helium';
+const MIN_FALLBACK_ATTEMPT_MS = 1_500;
+
+export function getFallbackModerationModel(primaryModel: string): string | null {
+  const normalized = primaryModel.trim();
+  if (normalized === PRIMARY_FAST_MODEL) return SECONDARY_AI_MODEL;
+  if (normalized === SECONDARY_AI_MODEL) return PRIMARY_FAST_MODEL;
+  return PRIMARY_FAST_MODEL;
+}
+
+export function getSafeModerationConfigInfo(): {
+  aiEnabled: boolean;
+  model: string;
+  fallbackModel: string | null;
+  timeoutMs: number;
+} {
+  const aiEnabled = isGeminiConfigured(env.geminiApiKey);
+  return {
+    aiEnabled,
+    model: env.geminiModerationModel,
+    fallbackModel: aiEnabled ? getFallbackModerationModel(env.geminiModerationModel) : null,
+    timeoutMs: env.geminiModerationTimeoutMs,
+  };
+}
+
 class ModerationTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`Gemini moderation timed out after ${timeoutMs}ms`);
+  constructor(timeoutMs: number, model: string) {
+    super(`Gemini moderation timed out after ${timeoutMs}ms (model=${model})`);
     this.name = 'ModerationTimeoutError';
   }
 }
 
-export async function moderateChatMessage(
-  text: string,
-  options: {
-    apiKey?: string;
-    model?: string;
-    timeoutMs?: number;
-    client?: ModerationClientLike;
-  } = {}
-): Promise<ModerationResult> {
-  const apiKey = options.apiKey ?? env.geminiApiKey;
-  const timeoutMs = options.timeoutMs ?? env.geminiModerationTimeoutMs;
-  const activeClient = options.client ?? customClientForTest;
-  const useGemini = Boolean(activeClient) || isGeminiConfigured(apiKey);
-  const startedAt = performance.now();
+function isRetryableProviderError(err: unknown): boolean {
+  if (err instanceof ModerationTimeoutError) return true;
+  if (!err || typeof err !== 'object') return false;
 
-  if (!useGemini) {
-    if (!fallbackNoticeLogged) {
-      fallbackNoticeLogged = true;
-      console.warn(
-        '[moderation] GEMINI_API_KEY is not configured. Using deterministic fallback rule filter (AI moderation is NOT active).'
-      );
-    }
-    const result = moderateWithFallbackRules(text);
-    return {
-      ...result,
-      durationMs: Math.round(performance.now() - startedAt),
-    };
+  const status =
+    'status' in err && typeof err.status === 'number'
+      ? err.status
+      : 'statusCode' in err && typeof err.statusCode === 'number'
+      ? err.statusCode
+      : undefined;
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
   }
 
-  const client = activeClient ?? (getGeminiClient(apiKey, timeoutMs) as unknown as ModerationClientLike);
-  const model = options.model ?? env.geminiModerationModel;
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('503') ||
+    msg.includes('429') ||
+    msg.includes('504') ||
+    msg.includes('high demand') ||
+    msg.includes('temporarily unavailable') ||
+    msg.includes('overloaded') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('fetch failed') ||
+    msg.includes('network')
+  );
+}
 
+async function runSingleGeminiAttempt(
+  client: ModerationClientLike,
+  model: string,
+  text: string,
+  attemptTimeoutMs: number
+): Promise<ModerationResult> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const requestPromise = client.interactions.create(
@@ -259,7 +289,7 @@ export async function moderateChatMessage(
         store: false,
       },
       {
-        timeout_ms: timeoutMs,
+        timeout_ms: attemptTimeoutMs,
         retries: { strategy: 'none' },
       }
     );
@@ -268,39 +298,149 @@ export async function moderateChatMessage(
     requestPromise.catch(() => undefined);
 
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new ModerationTimeoutError(timeoutMs)), timeoutMs);
+      timer = setTimeout(
+        () => reject(new ModerationTimeoutError(attemptTimeoutMs, model)),
+        attemptTimeoutMs
+      );
     });
 
     const interaction = await Promise.race([requestPromise, timeoutPromise]);
-    const parsed = parseModerationResponse(interaction.output_text);
-    return {
-      ...parsed,
-      model,
-      durationMs: Math.round(performance.now() - startedAt),
-    };
-  } catch (err) {
-    const durationMs = Math.round(performance.now() - startedAt);
-    // Log sanitized diagnostic without exposing user content or API keys
-    if (err instanceof ModerationTimeoutError) {
-      console.error(
-        `[moderation] Gemini moderation timed out (model=${model}, durationMs=${durationMs}, timeoutMs=${timeoutMs})`
-      );
-      throw new ServiceUnavailableError(
-        'Chat moderation timed out. Please try again in a moment.',
-        'MODERATION_UNAVAILABLE'
-      );
-    }
-    const msg = err instanceof Error ? err.message : 'Unknown moderation provider error';
-    console.error(
-      `[moderation] Gemini moderation request failed (model=${model}, durationMs=${durationMs}):`,
-      msg.slice(0, 200)
-    );
-    // Fail closed so abusive messages cannot bypass moderation during an AI outage
-    throw new ServiceUnavailableError(
-      'Chat moderation is temporarily unavailable. Please try again in a moment.',
-      'MODERATION_UNAVAILABLE'
-    );
+    return parseModerationResponse(interaction.output_text);
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export async function moderateChatMessage(
+  text: string,
+  options: {
+    apiKey?: string;
+    model?: string;
+    fallbackModel?: string | null;
+    timeoutMs?: number;
+    client?: ModerationClientLike;
+  } = {}
+): Promise<ModerationResult> {
+  const apiKey = options.apiKey ?? env.geminiApiKey;
+  const timeoutMs = options.timeoutMs ?? env.geminiModerationTimeoutMs;
+  const activeClient = options.client ?? customClientForTest;
+  const useGemini = Boolean(activeClient) || isGeminiConfigured(apiKey);
+  const overallStart = performance.now();
+
+  if (!useGemini) {
+    if (!fallbackNoticeLogged) {
+      fallbackNoticeLogged = true;
+      console.warn(
+        '[moderation] GEMINI_API_KEY is not configured. Using deterministic fallback rule filter (AI moderation is NOT active).'
+      );
+    }
+    const result = moderateWithFallbackRules(text);
+    return {
+      ...result,
+      durationMs: Math.round(performance.now() - overallStart),
+      attempts: 1,
+      fallbackUsed: false,
+    };
+  }
+
+  const client =
+    activeClient ?? (getGeminiClient(apiKey, timeoutMs) as unknown as ModerationClientLike);
+  const primaryModel = options.model ?? env.geminiModerationModel;
+  const fallbackModel =
+    options.fallbackModel === undefined
+      ? getFallbackModerationModel(primaryModel)
+      : options.fallbackModel;
+
+  const canTryFallback = Boolean(fallbackModel && fallbackModel !== primaryModel && timeoutMs >= 3200);
+  const primaryTimeoutMs = canTryFallback
+    ? Math.max(
+        1_500,
+        Math.min(timeoutMs - MIN_FALLBACK_ATTEMPT_MS - 200, Math.round(timeoutMs * 0.6))
+      )
+    : timeoutMs;
+
+  const modelsToTry = canTryFallback ? [primaryModel, fallbackModel as string] : [primaryModel];
+  let lastErr: unknown;
+  let lastModel = primaryModel;
+  let timedOut = false;
+
+  for (let i = 0; i < modelsToTry.length; i += 1) {
+    const model = modelsToTry[i];
+    lastModel = model;
+    const elapsedMs = Math.round(performance.now() - overallStart);
+    const remainingBudgetMs = timeoutMs - elapsedMs;
+    if (remainingBudgetMs <= 0) {
+      timedOut = true;
+      break;
+    }
+
+    const attemptTimeoutMs =
+      i === 0 ? Math.min(primaryTimeoutMs, remainingBudgetMs) : remainingBudgetMs;
+
+    try {
+      const parsed = await runSingleGeminiAttempt(client, model, text, attemptTimeoutMs);
+      const durationMs = Math.round(performance.now() - overallStart);
+      if (i > 0) {
+        console.info(
+          `[moderation] Fallback Gemini model succeeded (model=${model}, attempts=${i + 1}, durationMs=${durationMs})`
+        );
+      }
+      return {
+        ...parsed,
+        model,
+        durationMs,
+        attempts: i + 1,
+        fallbackUsed: i > 0,
+      };
+    } catch (err) {
+      lastErr = err;
+      const attemptElapsedMs = Math.round(performance.now() - overallStart);
+      const remainingAfterFail = timeoutMs - attemptElapsedMs;
+      if (err instanceof ModerationTimeoutError) {
+        timedOut = true;
+        console.warn(
+          `[moderation] Gemini attempt timed out (model=${model}, attempt=${i + 1}, elapsedMs=${attemptElapsedMs}, attemptTimeoutMs=${attemptTimeoutMs})`
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unknown moderation provider error';
+        console.warn(
+          `[moderation] Gemini attempt failed (model=${model}, attempt=${i + 1}, elapsedMs=${attemptElapsedMs}):`,
+          msg.slice(0, 200)
+        );
+      }
+
+      // Retry with the secondary Gemini AI model ONLY on transient failures when enough budget remains.
+      // Never fall back to rule-based moderation when Gemini is configured.
+      if (
+        i + 1 < modelsToTry.length &&
+        isRetryableProviderError(err) &&
+        remainingAfterFail >= MIN_FALLBACK_ATTEMPT_MS
+      ) {
+        continue;
+      }
+      break;
+    }
+  }
+
+  const totalDurationMs = Math.round(performance.now() - overallStart);
+  if (timedOut || lastErr instanceof ModerationTimeoutError) {
+    console.error(
+      `[moderation] Gemini moderation timed out (lastModel=${lastModel}, durationMs=${totalDurationMs}, timeoutMs=${timeoutMs})`
+    );
+    throw new ServiceUnavailableError(
+      'Chat moderation timed out. Please try again in a moment.',
+      'MODERATION_UNAVAILABLE'
+    );
+  }
+
+  const msg = lastErr instanceof Error ? lastErr.message : 'Unknown moderation provider error';
+  console.error(
+    `[moderation] Gemini moderation request failed (lastModel=${lastModel}, durationMs=${totalDurationMs}):`,
+    msg.slice(0, 200)
+  );
+  // Fail closed so abusive messages cannot bypass moderation during an AI outage
+  throw new ServiceUnavailableError(
+    'Chat moderation is temporarily unavailable. Please try again in a moment.',
+    'MODERATION_UNAVAILABLE'
+  );
 }

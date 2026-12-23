@@ -14,7 +14,7 @@ import type {
 import { MatchStreamClient } from '../../src/services/matchSocket.ts';
 import { createApp } from '../src/app.ts';
 import * as dbModule from '../src/config/database.ts';
-import { env } from '../src/config/env.ts';
+import { env, loadConfig } from '../src/config/env.ts';
 import { setDeliveryPublisher } from '../src/realtime/broadcaster.ts';
 import { attachMatchWebSocketHub, type MatchWsHub } from '../src/realtime/wsHub.ts';
 import { ballRepository } from '../src/repositories/ballRepository.ts';
@@ -28,6 +28,7 @@ import {
 import { clearChatServiceCachesForTest } from '../src/services/chatService.ts';
 import {
   getModerationInfo,
+  getSafeModerationConfigInfo,
   moderateChatMessage,
   moderateWithFallbackRules,
   setModerationClientOverride,
@@ -615,5 +616,156 @@ describe('Phase 9 Real-Time Fan Chat, Rate Limiting & AI Moderation', () => {
     expect(combined).not.toContain('SUPER_SECRET_CHAT_TEXT_987');
     expect(combined).not.toContain('timing-fan@example.com');
     expect(combined).not.toContain(token);
+  });
+
+  it('parses GEMINI_MODERATION_MODEL and GEMINI_MODERATION_TIMEOUT_MS safely including blank strings', () => {
+    const defaulted = loadConfig({
+      GEMINI_MODERATION_MODEL: '',
+      GEMINI_MODERATION_TIMEOUT_MS: '',
+    });
+    expect(defaulted.geminiModerationModel).toBe('gemini-3.5-flash-lite');
+    expect(defaulted.geminiModerationTimeoutMs).toBe(15000);
+
+    const custom = loadConfig({
+      GEMINI_MODERATION_MODEL: 'gemini-helium',
+      GEMINI_MODERATION_TIMEOUT_MS: '18000',
+    });
+    expect(custom.geminiModerationModel).toBe('gemini-helium');
+    expect(custom.geminiModerationTimeoutMs).toBe(18000);
+
+    const safeInfo = getSafeModerationConfigInfo();
+    expect(safeInfo.model).toBe(env.geminiModerationModel);
+    expect(safeInfo.timeoutMs).toBe(env.geminiModerationTimeoutMs);
+    expect(JSON.stringify(safeInfo)).not.toContain('apiKey');
+  });
+
+  it('retries with secondary Gemini AI model on transient 503/slow response (never rule-based fallback), and fails closed if both fail', async () => {
+    const seenModels: string[] = [];
+    const fallbackClient: ModerationClientLike = {
+      interactions: {
+        create: vi.fn(async (params) => {
+          const model = String(params.model);
+          seenModels.push(model);
+          if (model === 'gemini-3.5-flash-lite') {
+            throw new Error('503 gemini-3.5-flash-lite is currently experiencing high demand');
+          }
+          return { output_text: JSON.stringify({ allowed: true, category: 'safe' }) };
+        }),
+      },
+    };
+
+    const recovered = await moderateChatMessage('What a yorker!', {
+      client: fallbackClient,
+      model: 'gemini-3.5-flash-lite',
+      fallbackModel: 'gemini-helium',
+      timeoutMs: 5000,
+    });
+    expect(recovered.allowed).toBe(true);
+    expect(recovered.provider).toBe('gemini');
+    expect(recovered.model).toBe('gemini-helium');
+    expect(recovered.attempts).toBe(2);
+    expect(recovered.fallbackUsed).toBe(true);
+    expect(seenModels).toEqual(['gemini-3.5-flash-lite', 'gemini-helium']);
+
+    // Slow primary exceeding its attempt slice falls back to secondary AI model within total budget
+    const slowPrimaryModels: string[] = [];
+    const slowPrimaryClient: ModerationClientLike = {
+      interactions: {
+        create: vi.fn(async (params) => {
+          const model = String(params.model);
+          slowPrimaryModels.push(model);
+          if (model === 'gemini-3.5-flash-lite') {
+            return new Promise<{ output_text?: string }>((resolve) =>
+              setTimeout(
+                () => resolve({ output_text: JSON.stringify({ allowed: true, category: 'safe' }) }),
+                2500
+              )
+            );
+          }
+          return { output_text: JSON.stringify({ allowed: false, category: 'harassment' }) };
+        }),
+      },
+    };
+
+    const slowRecovered = await moderateChatMessage('You are an idiot', {
+      client: slowPrimaryClient,
+      model: 'gemini-3.5-flash-lite',
+      fallbackModel: 'gemini-helium',
+      timeoutMs: 3600,
+    });
+    expect(slowRecovered.allowed).toBe(false);
+    expect(slowRecovered.provider).toBe('gemini');
+    expect(slowRecovered.model).toBe('gemini-helium');
+    expect(slowRecovered.fallbackUsed).toBe(true);
+    expect(slowPrimaryModels).toEqual(['gemini-3.5-flash-lite', 'gemini-helium']);
+
+    // Both Gemini models failing fails closed with 503 (never returns fallback_rules)
+    const bothFailClient: ModerationClientLike = {
+      interactions: {
+        create: vi.fn(async () => {
+          throw new Error('503 service overloaded');
+        }),
+      },
+    };
+    await expect(
+      moderateChatMessage('Normal cricket cheer!', {
+        client: bothFailClient,
+        model: 'gemini-3.5-flash-lite',
+        fallbackModel: 'gemini-helium',
+        timeoutMs: 5000,
+      })
+    ).rejects.toMatchObject({ statusCode: 503, code: 'MODERATION_UNAVAILABLE' });
+  });
+
+  it('never persists, broadcasts, or duplicates a message when moderation times out and the user retries', async () => {
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch());
+    const createSpy = vi
+      .spyOn(chatRepository, 'create')
+      .mockImplementation(async (input) => makeChatMsg({ id: 'retry-after-timeout-1', text: input.text }));
+
+    let callCount = 0;
+    setModerationClientOverride({
+      interactions: {
+        create: vi.fn(async () => {
+          callCount += 1;
+          if (callCount <= 2) {
+            throw new Error('Request timed out');
+          }
+          return { output_text: JSON.stringify({ allowed: true, category: 'safe' }) };
+        }),
+      },
+    });
+
+    const token = makeToken('timeout-retry-fan');
+    const clientMessageId = 'timeout-retry-key-99';
+
+    // First send fails closed when moderation times out -> NOT persisted, NOT broadcast
+    const first = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Come on India!', clientMessageId });
+    expect(first.status).toBe(503);
+    expect(first.body.code).toBe('MODERATION_UNAVAILABLE');
+    expect(createSpy).toHaveBeenCalledTimes(0);
+    expect(publishedChats).toHaveLength(0);
+
+    // Retry with same clientMessageId succeeds once moderation recovers -> exactly 1 DB insert & 1 WS broadcast
+    const second = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Come on India!', clientMessageId });
+    expect(second.status).toBe(201);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(publishedChats).toHaveLength(1);
+
+    // Replaying same clientMessageId again does NOT duplicate
+    const third = await request(app)
+      .post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ text: 'Come on India!', clientMessageId });
+    expect(third.status).toBe(200);
+    expect(third.body.deduplicated).toBe(true);
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(publishedChats).toHaveLength(1);
   });
 });

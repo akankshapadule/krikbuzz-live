@@ -563,7 +563,7 @@ export function ChatPanel({
                 )}
                 <span className="hidden sm:inline">
                   {sending
-                    ? 'Sending'
+                    ? 'Checking'
                     : deliveryState === 'unconfirmed_timeout'
                     ? 'Retry'
                     : 'Send'}
@@ -575,16 +575,24 @@ export function ChatPanel({
                 aria-live="polite"
                 className={
                   deliveryState === 'confirmed'
-                    ? 'text-[#22C55E]'
+                    ? 'text-[#22C55E] font-medium'
                     : deliveryState === 'pending'
-                    ? 'text-slate-300'
+                    ? 'text-slate-200 font-medium'
+                    : deliveryState === 'failed'
+                    ? 'text-red-300'
+                    : deliveryState === 'unconfirmed_timeout'
+                    ? 'text-amber-300'
                     : 'text-slate-500'
                 }
               >
                 {deliveryState === 'pending'
-                  ? 'Checking moderation & saving…'
+                  ? 'Checking message...'
                   : deliveryState === 'confirmed'
-                  ? 'Delivered'
+                  ? 'Message delivered'
+                  : deliveryState === 'unconfirmed_timeout'
+                  ? 'Delivery unconfirmed'
+                  : deliveryState === 'failed'
+                  ? 'Message not sent'
                   : 'Enter to send · Shift+Enter for new line'}
               </span>
               <span

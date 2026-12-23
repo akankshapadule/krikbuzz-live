@@ -10,6 +10,7 @@ import { env } from './config/env.ts';
 import { setDeliveryPublisher } from './realtime/broadcaster.ts';
 import { attachMatchWebSocketHub } from './realtime/wsHub.ts';
 import { getAutoSimulator } from './services/autoSimulator.ts';
+import { getSafeModerationConfigInfo } from './services/moderationService.ts';
 
 const app = createApp();
 const server = http.createServer(app);
@@ -30,6 +31,7 @@ server.listen(env.port, HOST, () => {
   console.log(`[server] Krikbuzz Live API + WebSocket (/ws) listening on http://${HOST}:${env.port} (${env.nodeEnv})`);
   const dbInfo = getSafeDatabaseTargetInfo();
   console.log('[db] Target config:', JSON.stringify(dbInfo));
+  console.log('[moderation] Config:', JSON.stringify(getSafeModerationConfigInfo()));
   if (!isDatabaseConfigured()) {
     console.warn(
       '[server] DATABASE_URL is not set. /api/health will succeed, while database endpoints require PostgreSQL.'

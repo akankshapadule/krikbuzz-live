@@ -19,8 +19,14 @@ const EnvSchema = z.object({
   AUTO_SIMULATE_INTERVAL_MS: z.coerce.number().int().min(250).max(60000).default(3000),
   AUTO_SIMULATE_LOOP_ON_COMPLETE: z.string().trim().optional(),
   GEMINI_API_KEY: z.string().trim().optional().default(''),
-  GEMINI_MODERATION_MODEL: z.string().trim().min(1).default('gemini-helium'),
-  GEMINI_MODERATION_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30000).default(10000),
+  GEMINI_MODERATION_MODEL: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.string().trim().min(1).default('gemini-3.5-flash-lite')
+  ),
+  GEMINI_MODERATION_TIMEOUT_MS: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(1000).max(30000).default(15000)
+  ),
 });
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
