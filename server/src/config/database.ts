@@ -272,7 +272,7 @@ export function buildPoolConfig(databaseUrl: string, sslCaPem = ''): PoolConfig 
   return {
     connectionString,
     ...(ssl ? { ssl } : {}),
-    max: 20,
+    max: env.databasePoolMax,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
   };

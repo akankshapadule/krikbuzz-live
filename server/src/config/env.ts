@@ -9,6 +9,10 @@ const EnvSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
   DATABASE_URL: z.string().trim().optional().default(''),
   DATABASE_SSL_CA: z.string().trim().optional().default(''),
+  DATABASE_POOL_MAX: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(2).max(50).default(10)
+  ),
   JWT_SECRET: z.string().trim().optional().default(''),
   JWT_EXPIRES_IN: z.string().trim().default('1d'),
   BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(12),
@@ -98,6 +102,7 @@ export interface AppConfig {
   port: number;
   databaseUrl: string;
   databaseSslCa: string;
+  databasePoolMax: number;
   jwtSecret: string;
   jwtExpiresIn: string;
   bcryptRounds: number;
@@ -177,6 +182,7 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     port: raw.PORT,
     databaseUrl: raw.DATABASE_URL,
     databaseSslCa: raw.DATABASE_SSL_CA,
+    databasePoolMax: raw.DATABASE_POOL_MAX,
     jwtSecret,
     jwtExpiresIn: raw.JWT_EXPIRES_IN,
     bcryptRounds: raw.BCRYPT_ROUNDS,
