@@ -27,6 +27,14 @@ const EnvSchema = z.object({
     (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
     z.coerce.number().int().min(1000).max(30000).default(15000)
   ),
+  GEMINI_ASK_MODEL: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.string().trim().min(1).default('gemini-3.5-flash-lite')
+  ),
+  GEMINI_ASK_TIMEOUT_MS: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().min(1000).max(30000).default(12000)
+  ),
 });
 
 function parseOptionalBoolean(value: string | undefined): boolean | undefined {
@@ -55,6 +63,8 @@ export interface AppConfig {
   geminiApiKey: string;
   geminiModerationModel: string;
   geminiModerationTimeoutMs: number;
+  geminiAskModel: string;
+  geminiAskTimeoutMs: number;
   isProduction: boolean;
 }
 
@@ -118,6 +128,8 @@ export function loadConfig(overrides: Partial<NodeJS.ProcessEnv> = {}): AppConfi
     geminiApiKey: raw.GEMINI_API_KEY,
     geminiModerationModel: raw.GEMINI_MODERATION_MODEL,
     geminiModerationTimeoutMs: raw.GEMINI_MODERATION_TIMEOUT_MS,
+    geminiAskModel: raw.GEMINI_ASK_MODEL,
+    geminiAskTimeoutMs: raw.GEMINI_ASK_TIMEOUT_MS,
     isProduction,
   };
 }

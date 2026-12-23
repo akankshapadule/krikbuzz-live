@@ -1004,10 +1004,64 @@ export function buildPreviewGroundedAnswer(
     };
   }
 
+  if (q.includes('venue') || q.includes('where') || q.includes('stadium') || q.includes('ground')) {
+    return {
+      answer: `${match.title} (${match.series}) is at ${match.venue}.`,
+      grounded: true,
+      citations: [
+        { label: 'Venue', value: match.venue },
+        { label: 'Format', value: match.format },
+      ],
+    };
+  }
+
+  if (q.includes('toss')) {
+    return {
+      answer: match.toss ? `Toss update: ${match.toss}.` : 'Toss information is not available yet.',
+      grounded: Boolean(match.toss),
+      citations: match.toss ? [{ label: 'Toss', value: match.toss }] : undefined,
+    };
+  }
+
+  if (q.includes('which teams') || q.includes('teams playing') || q.includes('who is playing')) {
+    return {
+      answer: `${match.teams[0].name} (${match.teams[0].code}) vs ${match.teams[1].name} (${match.teams[1].code}) in ${match.series} (${match.format}).`,
+      grounded: true,
+      citations: [
+        { label: 'Teams', value: `${match.teams[0].code} vs ${match.teams[1].code}` },
+        { label: 'Format', value: match.format },
+      ],
+    };
+  }
+
+  if (q.includes('recent ball') || q.includes('last ball') || q.includes('latest ball')) {
+    const recent = [...balls].sort((a, b) => a.seq - b.seq).slice(-6);
+    const latest = recent[recent.length - 1];
+    const summary = recent
+      .map((b) =>
+        b.isWicket
+          ? `${b.over}.${b.ballInOver}: W`
+          : b.isBoundarySix
+          ? `${b.over}.${b.ballInOver}: 6`
+          : b.isBoundaryFour
+          ? `${b.over}.${b.ballInOver}: 4`
+          : `${b.over}.${b.ballInOver}: ${b.totalRuns}`
+      )
+      .join(', ');
+    return {
+      answer: `Recent deliveries: ${summary}. Latest ball (${latest.over}.${latest.ballInOver}): ${latest.commentary}`,
+      grounded: true,
+      citations: [
+        { label: 'Latest Over.Ball', value: `${latest.over}.${latest.ballInOver}` },
+        { label: 'Runs', value: String(latest.totalRuns) },
+      ],
+    };
+  }
+
   // Honest refusal for ungrounded or out-of-scope questions
   return {
     answer:
-      'In this Phase 1 demo, I can only answer questions supported by local match data (score, wickets, run rate, top scorer, boundaries, current bowler, or the last completed over). Full database-grounded AI Q&A connects in Phase 4.',
+      'That information is not available in the recorded preview match data. Try asking about the score, wickets, run rate, recent balls, venue, teams, top scorer, boundaries, current bowler, or last completed over.',
     grounded: false,
     refusalReason: 'insufficient_match_context',
   };

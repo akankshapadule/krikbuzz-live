@@ -534,7 +534,10 @@ export default function App() {
 
               {route === 'ask' && selectedMatch && (
                 <AskMatchPanel
+                  matchId={selectedMatch.id}
                   matchTitle={selectedMatch.title}
+                  teams={selectedMatch.teams}
+                  dataMode={dataMode}
                   backendAvailable={backendAvailable}
                   onAskQuestion={askMatchQuestion}
                 />

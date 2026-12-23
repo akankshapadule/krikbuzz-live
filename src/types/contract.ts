@@ -170,6 +170,8 @@ export interface AskMatchResponse {
   grounded: boolean;
   refusalReason?: string;
   citations?: AskMatchCitation[];
+  source?: 'gemini' | 'deterministic' | 'preview';
+  generatedAt?: string;
 }
 
 export interface ScoreboardSnapshot {

@@ -265,11 +265,16 @@ export const apiClient = {
     );
   },
 
-  askMatch(matchId: string, body: { question: string }): Promise<AskMatchResponse> {
+  askMatch(
+    matchId: string,
+    body: { question: string },
+    options: { signal?: AbortSignal } = {}
+  ): Promise<AskMatchResponse> {
     return requestJson<AskMatchResponse>(`/api/matches/${encodeURIComponent(matchId)}/ask`, {
       method: 'POST',
       body: JSON.stringify(body),
-      timeoutMs: 15_000,
+      timeoutMs: 18_000,
+      signal: options.signal,
     });
   },
 

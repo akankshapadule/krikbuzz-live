@@ -76,6 +76,7 @@ import { chatRepository } from '../src/repositories/chatRepository.ts';
 import { matchRepository } from '../src/repositories/matchRepository.ts';
 import { predictionRepository } from '../src/repositories/predictionRepository.ts';
 import { userRepository } from '../src/repositories/userRepository.ts';
+import { setAskClientOverride } from '../src/services/askMatchService.ts';
 import {
   InMemoryRollingWindowStore,
   setChatRateLimitStoreOverride,
@@ -402,20 +403,50 @@ describe('Krikbuzz Live Phase 2 API contract & security', () => {
   it('POST /api/matches/:id/ask answers from persisted balls and refuses unknown queries', async () => {
     vi.mocked(matchRepository.findById).mockResolvedValue(DEMO_MATCH);
     vi.mocked(ballRepository.listAllForMatch).mockResolvedValue(SAMPLE_BALLS);
+    setAskClientOverride({
+      interactions: {
+        create: vi.fn(async (params) => {
+          const input = String(params.input ?? '');
+          if (input.includes('weather forecast')) {
+            return {
+              output_text: JSON.stringify({
+                answer: 'Weather forecast details are not available in the recorded match data.',
+                grounded: false,
+                refusalReason: 'insufficient_match_context',
+              }),
+            };
+          }
+          return {
+            output_text: JSON.stringify({
+              answer: 'R. Sharma (IND) is the top scorer with 5 runs off 2 balls.',
+              grounded: true,
+              citations: [
+                { label: 'Batter', value: 'R. Sharma' },
+                { label: 'Runs (Balls)', value: '5 (2)' },
+              ],
+            }),
+          };
+        }),
+      },
+    });
+    try {
+      const scorerRes = await request(app)
+        .post('/api/matches/demo/ask')
+        .send({ question: 'Who is the top scorer?' });
+      expect(scorerRes.status).toBe(200);
+      expect(scorerRes.body.grounded).toBe(true);
+      expect(scorerRes.body.source).toBe('gemini');
+      expect(scorerRes.body.answer).toContain('R. Sharma');
+      expect(scorerRes.body.answer).toContain('5');
 
-    const scorerRes = await request(app)
-      .post('/api/matches/demo/ask')
-      .send({ question: 'Who is the top scorer?' });
-    expect(scorerRes.status).toBe(200);
-    expect(scorerRes.body.grounded).toBe(true);
-    expect(scorerRes.body.answer).toContain('R. Sharma');
-    expect(scorerRes.body.answer).toContain('5');
-
-    const unknownRes = await request(app)
-      .post('/api/matches/demo/ask')
-      .send({ question: 'What is the weather forecast next Tuesday?' });
-    expect(unknownRes.status).toBe(200);
-    expect(unknownRes.body.grounded).toBe(false);
+      const unknownRes = await request(app)
+        .post('/api/matches/demo/ask')
+        .send({ question: 'What is the weather forecast next Tuesday?' });
+      expect(unknownRes.status).toBe(200);
+      expect(unknownRes.body.grounded).toBe(false);
+    } finally {
+      setAskClientOverride(null);
+    }
   });
 
   it('POST /api/matches/:id/simulate returns 401 unauthenticated, 403 fan, 201 admin with scoreboard, and 409 completed', async () => {

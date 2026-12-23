@@ -962,17 +962,24 @@ export function useMatchCentre() {
   );
 
   const askMatchQuestion = useCallback(
-    async (question: string): Promise<AskMatchResponse> => {
+    async (
+      question: string,
+      options: { signal?: AbortSignal } = {}
+    ): Promise<AskMatchResponse> => {
       if (!selectedMatch) {
         return {
           answer: 'Select a match to ask questions about match statistics.',
           grounded: false,
+          source: 'preview',
         };
       }
       if (dataMode === 'live') {
-        return apiClient.askMatch(selectedMatch.id, { question });
+        return apiClient.askMatch(selectedMatch.id, { question }, { signal: options.signal });
       }
-      return buildPreviewGroundedAnswer(selectedMatch, activeBalls, question);
+      return {
+        ...buildPreviewGroundedAnswer(selectedMatch, activeBalls, question),
+        source: 'preview',
+      };
     },
     [selectedMatch, activeBalls, dataMode]
   );
