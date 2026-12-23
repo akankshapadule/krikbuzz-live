@@ -103,6 +103,17 @@ export const ballRepository = {
     return Number(result.rows[0].max_seq);
   },
 
+  async findByMatchAndSeq(matchId: string, seq: number): Promise<BallEvent | null> {
+    const result = await query<DbBallRow>(
+      `SELECT *
+       FROM balls
+       WHERE match_id = $1 AND seq = $2
+       LIMIT 1`,
+      [matchId, seq]
+    );
+    return result.rows[0] ? toBallEvent(result.rows[0]) : null;
+  },
+
   async getNextSeq(client: PoolClient, matchId: string): Promise<number> {
     const result = await client.query<{ next_seq: string | number }>(
       `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq

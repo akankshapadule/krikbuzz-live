@@ -249,9 +249,12 @@ export class MatchStreamClient {
         typeof c.id === 'string' &&
         typeof c.matchId === 'string' &&
         typeof c.ballSeq === 'number' &&
+        Number.isFinite(c.ballSeq) &&
+        c.ballSeq >= 0 &&
         typeof c.commentary === 'string' &&
         (c.source === 'ai' || c.source === 'fallback') &&
         typeof c.createdAt === 'string' &&
+        message.matchId === this.options.matchId &&
         c.matchId === this.options.matchId
       ) {
         this.options.onCommentary(c);

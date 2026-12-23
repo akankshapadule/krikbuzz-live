@@ -277,7 +277,9 @@ export function attachMatchWebSocketHub(
         const effectiveCommentarySince = rolledOver
           ? 0
           : commentarySinceSeq !== null
-          ? commentarySinceSeq
+          ? commentarySinceSeq > currentMaxSeq
+            ? 0
+            : commentarySinceSeq
           : effectiveSinceSeq;
         const sentCommentarySeqs = new Set<number>();
         if (typeof commentaryRepository.listSince === 'function') {
@@ -288,7 +290,11 @@ export function attachMatchWebSocketHub(
               200
             );
             for (const entry of missedCommentary) {
-              if (!sentCommentarySeqs.has(entry.ballSeq)) {
+              if (
+                entry.matchId === matchId &&
+                entry.ballSeq <= Math.max(currentMaxSeq, client.lastSentSeq) &&
+                !sentCommentarySeqs.has(entry.ballSeq)
+              ) {
                 safeSend(socket, { type: 'commentary', matchId, commentary: entry });
                 sentCommentarySeqs.add(entry.ballSeq);
               }
@@ -302,7 +308,7 @@ export function attachMatchWebSocketHub(
         }
 
         const pendingCommentary = client.commentaryQueue
-          .filter((entry) => !sentCommentarySeqs.has(entry.ballSeq))
+          .filter((entry) => entry.matchId === matchId && !sentCommentarySeqs.has(entry.ballSeq))
           .sort((a, b) => a.ballSeq - b.ballSeq);
         client.commentaryQueue = [];
         for (const entry of pendingCommentary) {

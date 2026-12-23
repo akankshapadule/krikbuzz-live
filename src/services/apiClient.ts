@@ -289,7 +289,7 @@ export const apiClient = {
     const qs = params.toString();
     return requestJson<CommentaryHistoryResponse>(
       `/api/matches/${encodeURIComponent(matchId)}/commentary${qs ? `?${qs}` : ''}`,
-      { timeoutMs: 10_000, signal: options.signal }
+      { timeoutMs: 10_000, cache: 'no-store', signal: options.signal }
     );
   },
 

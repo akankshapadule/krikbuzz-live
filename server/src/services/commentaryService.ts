@@ -57,6 +57,7 @@ export interface GenerateCommentaryResult {
   record: LiveCommentaryRecord | null;
   inserted: boolean;
   skippedDuplicate: boolean;
+  skippedStale?: boolean;
   source?: LiveCommentarySource;
 }
 
@@ -431,8 +432,12 @@ async function generateWithGemini(
 export const commentaryService = {
   async getRecentCommentary(matchId: string, limit = 30): Promise<CommentaryHistoryResponse> {
     const records = await commentaryRepository.listRecent(matchId, limit);
-    const lastSeq = records.reduce((max, item) => Math.max(max, item.ballSeq), 0);
-    return { commentary: records, lastSeq };
+    const ordered = [...records].sort((a, b) => {
+      if (a.ballSeq !== b.ballSeq) return b.ballSeq - a.ballSeq;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+    const lastSeq = ordered.reduce((max, item) => Math.max(max, item.ballSeq), 0);
+    return { commentary: ordered, lastSeq };
   },
 
   async getCommentarySince(
@@ -441,8 +446,9 @@ export const commentaryService = {
     limit = 100
   ): Promise<CommentaryHistoryResponse> {
     const records = await commentaryRepository.listSince(matchId, sinceSeq, limit);
-    const lastSeq = records.reduce((max, item) => Math.max(max, item.ballSeq), sinceSeq);
-    return { commentary: records, lastSeq };
+    const ordered = [...records].sort((a, b) => a.ballSeq - b.ballSeq);
+    const lastSeq = ordered.reduce((max, item) => Math.max(max, item.ballSeq), sinceSeq);
+    return { commentary: ordered, lastSeq };
   },
 
   /**
@@ -508,6 +514,26 @@ export const commentaryService = {
         }
       }
 
+      // Verify the delivery still exists in PostgreSQL with the same identity after async generation
+      // so a match reset during a slow Gemini call cannot re-insert or broadcast stale commentary.
+      const currentBall = await ballRepository.findByMatchAndSeq(ball.matchId, ball.seq);
+      if (
+        !currentBall ||
+        currentBall.id !== ball.id ||
+        currentBall.innings !== ball.innings ||
+        currentBall.over !== ball.over
+      ) {
+        console.warn(
+          `[commentary] Discarding stale commentary for ${ball.matchId}#${ball.seq}; ball no longer matches active match.`
+        );
+        return {
+          record: null,
+          inserted: false,
+          skippedDuplicate: false,
+          skippedStale: true,
+        };
+      }
+
       const persisted = await commentaryRepository.insertIfAbsent({
         matchId: ball.matchId,
         ballSeq: ball.seq,
@@ -517,6 +543,15 @@ export const commentaryService = {
         commentary: commentaryText,
         source,
       });
+
+      if (!persisted.record) {
+        return {
+          record: null,
+          inserted: false,
+          skippedDuplicate: false,
+          skippedStale: persisted.skippedStale ?? true,
+        };
+      }
 
       if (persisted.inserted) {
         // Best-effort mirror onto balls table so REST ball replay also includes generated commentary

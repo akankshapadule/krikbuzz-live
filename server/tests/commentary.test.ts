@@ -19,7 +19,15 @@ import {
   setCommentaryClientOverride,
   type CommentaryClientLike,
 } from '../src/services/commentaryService.ts';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { matchService } from '../src/services/matchService.ts';
+import { LiveCommentaryPanel } from '../../src/components/ai/LiveCommentaryPanel.tsx';
+import {
+  computePendingCommentaryBallSeq,
+  mergeCommentaryBySeq,
+  reconcileCommentarySnapshot,
+} from '../../src/domain/commentary.ts';
 import { MatchStreamClient } from '../../src/services/matchSocket.ts';
 import type {
   BallEvent,
@@ -313,6 +321,7 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
     });
 
     const ball = makeBall({ runsOffBat: 4, totalRuns: 4, isBoundaryFour: true });
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockResolvedValue(ball);
     const result = await commentaryService.generateForBall(ball, makeMatch(), makeScoreboard());
 
     expect(createSpy).toHaveBeenCalledTimes(1);
@@ -369,6 +378,7 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
     });
 
     const ball = makeBall({ runsOffBat: 6, totalRuns: 6, isBoundarySix: true });
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockResolvedValue(ball);
     const promise = commentaryService.generateForBall(ball, makeMatch(), makeScoreboard());
     await vi.advanceTimersByTimeAsync(1600);
     const result = await promise;
@@ -381,6 +391,9 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
 
   it('falls back deterministically on Gemini failure (429/503), invalid JSON, and ungrounded text', async () => {
     vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockImplementation(async (_matchId, seq) =>
+      makeBall({ seq, id: `ball-${seq}` })
+    );
     vi.spyOn(ballRepository, 'updateCommentary').mockResolvedValue();
     vi.spyOn(commentaryRepository, 'insertIfAbsent').mockImplementation(async (input) => ({
       record: {
@@ -405,14 +418,22 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
         },
       },
     });
-    const res429 = await commentaryService.generateForBall(makeBall({ seq: 21 }), makeMatch(), makeScoreboard());
+    const res429 = await commentaryService.generateForBall(
+      makeBall({ seq: 21, id: 'ball-21' }),
+      makeMatch(),
+      makeScoreboard()
+    );
     expect(res429.source).toBe('fallback');
 
     // 2. Empty / invalid JSON
     setCommentaryClientOverride({
       interactions: { create: async () => ({ output_text: '{not-json' }) },
     });
-    const resBadJson = await commentaryService.generateForBall(makeBall({ seq: 22 }), makeMatch(), makeScoreboard());
+    const resBadJson = await commentaryService.generateForBall(
+      makeBall({ seq: 22, id: 'ball-22' }),
+      makeMatch(),
+      makeScoreboard()
+    );
     expect(resBadJson.source).toBe('fallback');
 
     // 3. Hallucinated wicket on a dot ball
@@ -426,7 +447,7 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
       },
     });
     const resHallucinated = await commentaryService.generateForBall(
-      makeBall({ seq: 23, runsOffBat: 0, totalRuns: 0, isWicket: false }),
+      makeBall({ seq: 23, id: 'ball-23', runsOffBat: 0, totalRuns: 0, isWicket: false }),
       makeMatch(),
       makeScoreboard()
     );
@@ -470,6 +491,7 @@ describe('AI-Powered Live Cricket Commentary — Generation, Fallback & Deduplic
 
     // Concurrent race where DB unique constraint wins -> insertIfAbsent returns inserted: false -> skips broadcast
     vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValueOnce(null);
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockResolvedValueOnce(makeBall());
     vi.spyOn(commentaryRepository, 'insertIfAbsent').mockResolvedValueOnce({
       record: existing,
       inserted: false,
@@ -667,5 +689,324 @@ describe('AI-Powered Live Cricket Commentary — REST Replay & WebSocket Deliver
     client.handleMessage({ type: 'commentary', matchId: 'other-match', commentary: otherMatchEntry });
 
     expect(received).toEqual([validEntry]);
+  });
+});
+
+describe('AI-Powered Live Cricket Commentary — Stale Ball #262 Regression Guards', () => {
+  beforeEach(() => {
+    clearCommentaryInFlightForTest();
+    setCommentaryClientOverride(null);
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    clearCommentaryInFlightForTest();
+    setCommentaryClientOverride(null);
+    vi.restoreAllMocks();
+  });
+
+  it('joins ai_commentary against balls on read and guards insertIfAbsent atomically against resets', async () => {
+    const querySpy = vi.spyOn(dbModule, 'query').mockResolvedValue({
+      rows: [
+        {
+          id: 'c-122',
+          match_id: 'demo',
+          ball_seq: 122,
+          innings: 1,
+          over_number: 19,
+          context_label: 'Over 19.2 · AUS 181/9',
+          commentary: 'Dot ball to close out over 19.2.',
+          source: 'ai',
+          created_at: '2026-12-23T15:40:37.679Z',
+        },
+      ],
+    } as never);
+
+    const recent = await commentaryRepository.listRecent('demo', 10);
+    expect(recent).toHaveLength(1);
+    expect(recent[0].ballSeq).toBe(122);
+    const listRecentSql = String(querySpy.mock.calls[0][0]);
+    expect(listRecentSql).toContain('INNER JOIN balls b');
+    expect(listRecentSql).toContain('b.innings = c.innings');
+    expect(listRecentSql).toContain('b.over_number = c.over_number');
+    expect(listRecentSql).toContain('ORDER BY c.ball_seq DESC, c.created_at DESC');
+
+    await commentaryRepository.listSince('demo', 100, 50);
+    const listSinceSql = String(querySpy.mock.calls[1][0]);
+    expect(listSinceSql).toContain('INNER JOIN balls b');
+    expect(listSinceSql).toContain('c.ball_seq > $2');
+
+    // Simulate ball deleted by match reset before insertIfAbsent completes
+    querySpy.mockResolvedValueOnce({ rows: [] } as never);
+    querySpy.mockResolvedValueOnce({ rows: [] } as never);
+    const staleInsert = await commentaryRepository.insertIfAbsent({
+      matchId: 'demo',
+      ballSeq: 262,
+      innings: 2,
+      overNumber: 19,
+      contextLabel: 'Over 19.6 · IND 195/6',
+      commentary: 'Stale orphan commentary.',
+      source: 'ai',
+    });
+    expect(staleInsert).toEqual({ record: null, inserted: false, skippedStale: true });
+    const insertSql = String(querySpy.mock.calls[2][0]);
+    expect(insertSql).toContain('WHERE EXISTS');
+    expect(insertSql).toContain('FROM balls b');
+  });
+
+  it('discards stale in-flight commentary when match resets while Gemini is running', async () => {
+    setCommentaryClientOverride({
+      interactions: {
+        create: async () => ({
+          output_text: JSON.stringify({
+            commentary: 'FOUR! R. Sharma hits P. Cummins cleanly for four, IND 18/1.',
+          }),
+        }),
+      },
+    });
+
+    vi.spyOn(commentaryRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    // Ball disappeared or replaced by a different delivery UUID after match reset
+    vi.spyOn(ballRepository, 'findByMatchAndSeq').mockResolvedValue(null);
+    const insertSpy = vi.spyOn(commentaryRepository, 'insertIfAbsent');
+    const updateBallSpy = vi.spyOn(ballRepository, 'updateCommentary');
+    const published: LiveCommentaryRecord[] = [];
+    setDeliveryPublisher({
+      publishBall: () => {},
+      publishCommentary: (c) => published.push(c),
+    });
+
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const staleBall = makeBall({ seq: 262, id: 'old-cycle-uuid', innings: 2, over: 19 });
+    const result = await commentaryService.generateForBall(staleBall, makeMatch(), makeScoreboard());
+
+    expect(result.inserted).toBe(false);
+    expect(result.record).toBeNull();
+    expect(result.skippedStale).toBe(true);
+    expect(insertSpy).not.toHaveBeenCalled();
+    expect(updateBallSpy).not.toHaveBeenCalled();
+    expect(published).toHaveLength(0);
+  });
+
+  it('sets Cache-Control: no-store and recovers cleanly when GET commentary receives a stale since cursor', async () => {
+    const app = createApp();
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch({ lastSeq: 122 }));
+
+    const currentRows: LiveCommentaryRecord[] = [
+      {
+        id: 'c-122',
+        matchId: 'demo',
+        ballSeq: 122,
+        innings: 1,
+        overNumber: 19,
+        contextLabel: 'Over 19.2 · AUS 181/9',
+        commentary: 'Current match latest commentary.',
+        source: 'ai',
+        createdAt: '2026-12-23T15:40:37.679Z',
+      },
+    ];
+    const recentSpy = vi.spyOn(commentaryRepository, 'listRecent').mockResolvedValue(currentRows);
+    const sinceSpy = vi.spyOn(commentaryRepository, 'listSince').mockResolvedValue([]);
+
+    // Client sends stale cursor 262 from before reset while match.lastSeq is 122
+    const res = await request(app).get('/api/matches/demo/commentary?since=262&limit=30');
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(recentSpy).toHaveBeenCalledWith('demo', 30);
+    expect(sinceSpy).not.toHaveBeenCalled();
+    expect(res.body.lastSeq).toBe(122);
+    expect(res.body.commentary[0].ballSeq).toBe(122);
+  });
+
+  it('clamps stale commentarySince cursors above currentMaxSeq during WebSocket replay', async () => {
+    const server = http.createServer();
+    const hub: MatchWsHub = attachMatchWebSocketHub(server, ['http://localhost:3000']);
+
+    const validEntry: LiveCommentaryRecord = {
+      id: 'c-122',
+      matchId: 'demo',
+      ballSeq: 122,
+      innings: 1,
+      overNumber: 19,
+      contextLabel: 'Over 19.2 · AUS 181/9',
+      commentary: 'Latest valid delivery commentary.',
+      source: 'ai',
+      createdAt: '2026-12-23T15:40:37.679Z',
+    };
+    const orphanEntry: LiveCommentaryRecord = {
+      id: 'c-262',
+      matchId: 'demo',
+      ballSeq: 262,
+      innings: 2,
+      overNumber: 19,
+      contextLabel: 'Over 19.6 · IND 195/6',
+      commentary: 'Stale orphan from previous match.',
+      source: 'ai',
+      createdAt: '2026-12-23T15:32:53.533Z',
+    };
+
+    vi.spyOn(matchRepository, 'findById').mockResolvedValue(makeMatch({ lastSeq: 122 }));
+    vi.spyOn(ballRepository, 'getMaxSeq').mockResolvedValue(122);
+    vi.spyOn(ballRepository, 'listSince').mockResolvedValue([]);
+    vi.spyOn(ballRepository, 'listAllForMatch').mockResolvedValue([]);
+    const listSinceSpy = vi
+      .spyOn(commentaryRepository, 'listSince')
+      .mockResolvedValue([validEntry, orphanEntry]);
+
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const port = (server.address() as { port: number }).port;
+
+    const received: WebSocketInboundMessage[] = [];
+    const ws = new WebSocket(`ws://localhost:${port}/ws?matchId=demo&since=122&commentarySince=262`);
+
+    await new Promise<void>((resolve, reject) => {
+      ws.on('message', (data) => {
+        const parsed = JSON.parse(String(data)) as WebSocketInboundMessage;
+        received.push(parsed);
+        if (parsed.type === 'commentary') {
+          resolve();
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Give a brief tick to verify orphan 262 is NOT sent
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(listSinceSpy).toHaveBeenCalledWith('demo', 0, 200);
+    const commentaryEvents = received.filter(
+      (msg): msg is Extract<WebSocketInboundMessage, { type: 'commentary' }> =>
+        msg.type === 'commentary'
+    );
+    expect(commentaryEvents.map((e) => e.commentary.ballSeq)).toEqual([122]);
+
+    ws.close();
+    await hub.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('orders, deduplicates, isolates by match, reconciles resets, and rejects stale ball #262 on the frontend', () => {
+    const staleOrphan: LiveCommentaryRecord = {
+      id: 'c-262',
+      matchId: 'demo',
+      ballSeq: 262,
+      innings: 2,
+      overNumber: 19,
+      contextLabel: 'Over 19.6 · IND 195/6',
+      commentary: 'Stale orphan commentary.',
+      source: 'ai',
+      createdAt: '2026-12-23T15:32:53.533Z',
+    };
+    const latest122: LiveCommentaryRecord = {
+      id: 'c-122',
+      matchId: 'demo',
+      ballSeq: 122,
+      innings: 1,
+      overNumber: 19,
+      contextLabel: 'Over 19.2 · AUS 181/9',
+      commentary: 'Newest delivery commentary.',
+      source: 'ai',
+      createdAt: '2026-12-23T15:40:37.679Z',
+    };
+    const prev121: LiveCommentaryRecord = {
+      id: 'c-121',
+      matchId: 'demo',
+      ballSeq: 121,
+      innings: 1,
+      overNumber: 19,
+      contextLabel: 'Over 19.1 · AUS 181/9',
+      commentary: 'Previous delivery commentary.',
+      source: 'fallback',
+      createdAt: '2026-12-23T15:40:34.000Z',
+    };
+    const otherMatch: LiveCommentaryRecord = {
+      ...latest122,
+      id: 'other-122',
+      matchId: 'other-match',
+    };
+
+    const merged = mergeCommentaryBySeq([staleOrphan, prev121], [latest122, otherMatch], {
+      matchId: 'demo',
+      maxBallSeq: 122,
+      enforceMaxSeq: true,
+    });
+    expect(merged.map((e) => e.ballSeq)).toEqual([122, 121]);
+
+    // Reconnect snapshot after server reset/purge replaces stale local state completely
+    const reconciled = reconcileCommentarySnapshot({
+      existing: [staleOrphan],
+      incoming: [prev121, latest122],
+      matchId: 'demo',
+      serverLastSeq: 122,
+      currentLastSeq: 262,
+      maxBallSeq: 122,
+    });
+    expect(reconciled.replaced).toBe(true);
+    expect(reconciled.lastSeq).toBe(122);
+    expect(reconciled.entries.map((e) => e.ballSeq)).toEqual([122, 121]);
+
+    // Pending indicator ignores stale #262 and accurately flags ball #123
+    const pending = computePendingCommentaryBallSeq({
+      dataMode: 'live',
+      matchId: 'demo',
+      activeBalls: [makeBall({ seq: 122 }), makeBall({ seq: 123 })],
+      commentary: [staleOrphan, latest122],
+    });
+    expect(pending).toBe(123);
+
+    const caughtUp = computePendingCommentaryBallSeq({
+      dataMode: 'live',
+      matchId: 'demo',
+      activeBalls: [makeBall({ seq: 122 })],
+      commentary: [latest122],
+    });
+    expect(caughtUp).toBeNull();
+  });
+
+  it('renders latest entry first with ball number, innings, context, and timestamp on both latest and history cards', () => {
+    const html = renderToStaticMarkup(
+      createElement(LiveCommentaryPanel, {
+        items: [
+          {
+            id: 'c-121',
+            matchId: 'demo',
+            ballSeq: 121,
+            innings: 1,
+            overNumber: 19,
+            contextLabel: 'Over 19.1 · AUS 181/9',
+            commentary: 'Earlier delivery text.',
+            source: 'fallback',
+            createdAt: '2026-12-23T15:40:34.000Z',
+          },
+          {
+            id: 'c-122',
+            matchId: 'demo',
+            ballSeq: 122,
+            innings: 1,
+            overNumber: 19,
+            contextLabel: 'Over 19.2 · AUS 181/9',
+            commentary: 'Newest delivery text.',
+            source: 'ai',
+            createdAt: '2026-12-23T15:40:37.679Z',
+          },
+        ],
+        loading: false,
+        pendingBallSeq: 123,
+        error: null,
+        dataMode: 'live',
+      })
+    );
+
+    expect(html.indexOf('Newest delivery text.')).toBeLessThan(
+      html.indexOf('Earlier delivery text.')
+    );
+    expect(html).toContain('Ball #122');
+    expect(html).toContain('Ball #121');
+    expect(html).toContain('Innings 1');
+    expect(html).toContain('Over 19.2 · AUS 181/9');
+    expect(html).toContain('Over 19.1 · AUS 181/9');
+    expect(html).toContain('Generating commentary for ball #123');
+    expect(html).toContain('Showing latest completed entry (#122)');
   });
 });

@@ -8,6 +8,12 @@ import {
   saveAskHistoryToSession,
   type AskHistoryMap,
 } from '../domain/askHistory';
+import {
+  COMMENTARY_LIMIT,
+  computePendingCommentaryBallSeq,
+  mergeCommentaryBySeq,
+  reconcileCommentarySnapshot,
+} from '../domain/commentary';
 import { computeMatchState, mergeBallsBySeq, scorePredictionBucket } from '../domain/cricket';
 import { ApiError, apiClient, isAbortError, isTimeoutError } from '../services/apiClient';
 import { MatchStreamClient } from '../services/matchSocket';
@@ -45,8 +51,6 @@ const RATE_LIMIT_MAX = 5;
 const RATE_LIMIT_WINDOW_MS = 10_000;
 const CHAT_MAX_LENGTH = 500;
 const CHAT_PAGE_SIZE = 50;
-const COMMENTARY_LIMIT = 30;
-const COMMENTARY_MAX_IN_MEMORY = 60;
 
 function buildPreviewCommentaryMap(): Record<string, LiveCommentaryRecord[]> {
   const byMatch: Record<string, LiveCommentaryRecord[]> = {};
@@ -66,27 +70,6 @@ function buildPreviewCommentaryMap(): Record<string, LiveCommentaryRecord[]> {
     byMatch[item.matchId] = [...existing, entry];
   }
   return byMatch;
-}
-
-function mergeCommentaryBySeq(
-  existing: LiveCommentaryRecord[],
-  incoming: LiveCommentaryRecord[]
-): LiveCommentaryRecord[] {
-  const byKey = new Map<string, LiveCommentaryRecord>();
-  for (const entry of existing) {
-    const key = entry.ballSeq > 0 ? `seq:${entry.ballSeq}` : `id:${entry.id}`;
-    byKey.set(key, entry);
-  }
-  for (const entry of incoming) {
-    const key = entry.ballSeq > 0 ? `seq:${entry.ballSeq}` : `id:${entry.id}`;
-    byKey.set(key, entry);
-  }
-  return Array.from(byKey.values())
-    .sort((a, b) => {
-      if (a.ballSeq !== b.ballSeq) return b.ballSeq - a.ballSeq;
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-    })
-    .slice(0, COMMENTARY_MAX_IN_MEMORY);
 }
 
 function mergeChatMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
@@ -149,6 +132,11 @@ export function useMatchCentre() {
 
   const lastSeqRef = useRef<number>(PREVIEW_BALLS.demo.length);
   const lastCommentarySeqRef = useRef<number>(0);
+  const commentaryReqIdRef = useRef<number>(0);
+  const activeMatchIdRef = useRef<string>(selectedMatchId);
+  useEffect(() => {
+    activeMatchIdRef.current = selectedMatchId;
+  }, [selectedMatchId]);
   const wsClientRef = useRef<MatchStreamClient | null>(null);
   const wasReconnectingRef = useRef<boolean>(false);
   const chatActionAbortRef = useRef<AbortController | null>(null);
@@ -161,6 +149,7 @@ export function useMatchCentre() {
     return () => {
       chatActionAbortRef.current?.abort();
       chatActionAbortRef.current = null;
+      commentaryReqIdRef.current += 1;
     };
   }, [selectedMatchId, dataMode]);
 
@@ -398,22 +387,30 @@ export function useMatchCentre() {
         }
         setChatLoading(false);
 
-        if (commentaryRes) {
-          const mergedCommentary = mergeCommentaryBySeq([], commentaryRes.commentary);
-          setCommentaryByMatch((prev) => ({
-            ...prev,
-            [matchId]: mergedCommentary,
-          }));
-          lastCommentarySeqRef.current = commentaryRes.lastSeq;
-        }
-        setCommentaryLoading(false);
-
         const initialSeq = merged.length > 0 ? merged[merged.length - 1].seq : 0;
-        lastSeqRef.current = initialSeq;
+        const authoritativeMaxSeq = Math.max(initialSeq, detail.match.lastSeq ?? 0);
+        lastSeqRef.current = authoritativeMaxSeq;
         if (initialSeq > 0) {
           setLastUpdatedSeq(initialSeq);
           storage.setLastSeq(matchId, initialSeq);
         }
+
+        if (commentaryRes) {
+          const mergedCommentary = mergeCommentaryBySeq([], commentaryRes.commentary, {
+            matchId,
+            maxBallSeq: authoritativeMaxSeq,
+            enforceMaxSeq: true,
+          });
+          setCommentaryByMatch((prev) => ({
+            ...prev,
+            [matchId]: mergedCommentary,
+          }));
+          lastCommentarySeqRef.current = mergedCommentary.reduce(
+            (max, item) => Math.max(max, item.ballSeq),
+            0
+          );
+        }
+        setCommentaryLoading(false);
 
         const socket = new MatchStreamClient({
           matchId,
@@ -531,13 +528,22 @@ export function useMatchCentre() {
             });
           },
           onCommentary: (incomingCommentary) => {
-            if (cancelled) return;
+            if (cancelled || incomingCommentary.matchId !== matchId) return;
+            // Reject stale commentary from before a match reset (e.g. seq 262 while match is at seq 122).
+            if (
+              incomingCommentary.ballSeq > 0 &&
+              incomingCommentary.ballSeq > lastSeqRef.current
+            ) {
+              return;
+            }
+            const ceiling = lastSeqRef.current;
             setCommentaryByMatch((prev) => ({
               ...prev,
-              [incomingCommentary.matchId]: mergeCommentaryBySeq(
-                prev[incomingCommentary.matchId] ?? [],
-                [incomingCommentary]
-              ),
+              [matchId]: mergeCommentaryBySeq(prev[matchId] ?? [], [incomingCommentary], {
+                matchId,
+                maxBallSeq: ceiling,
+                enforceMaxSeq: true,
+              }),
             }));
             if (incomingCommentary.ballSeq > lastCommentarySeqRef.current) {
               lastCommentarySeqRef.current = incomingCommentary.ballSeq;
@@ -567,22 +573,31 @@ export function useMatchCentre() {
                   if (cancelled || isAbortError(err)) return;
                   // Keep current messages visible; user can retry or wait for next sync
                 });
-              // Re-sync missed commentary since our last seen ballSeq
+              // Re-sync the latest commentary window (no stale `since` cursor) so missed entries
+              // are recovered and any reset/orphan purge replaces outdated local state immediately.
               void apiClient
                 .getCommentary(matchId, {
-                  since: lastCommentarySeqRef.current,
-                  limit: 100,
+                  limit: COMMENTARY_LIMIT,
                   signal: abortController.signal,
                 })
                 .then((res) => {
-                  if (cancelled || res.commentary.length === 0) return;
-                  setCommentaryByMatch((prev) => ({
-                    ...prev,
-                    [matchId]: mergeCommentaryBySeq(prev[matchId] ?? [], res.commentary),
-                  }));
-                  if (res.lastSeq > lastCommentarySeqRef.current) {
-                    lastCommentarySeqRef.current = res.lastSeq;
-                  }
+                  if (cancelled || activeMatchIdRef.current !== matchId) return;
+                  const ceiling = lastSeqRef.current;
+                  setCommentaryByMatch((prev) => {
+                    const reconciled = reconcileCommentarySnapshot({
+                      existing: prev[matchId] ?? [],
+                      incoming: res.commentary,
+                      matchId,
+                      serverLastSeq: res.lastSeq,
+                      currentLastSeq: lastCommentarySeqRef.current,
+                      maxBallSeq: ceiling,
+                    });
+                    lastCommentarySeqRef.current = reconciled.lastSeq;
+                    return {
+                      ...prev,
+                      [matchId]: reconciled.entries,
+                    };
+                  });
                   setCommentaryError(null);
                 })
                 .catch((err) => {
@@ -1166,19 +1181,37 @@ export function useMatchCentre() {
 
   const retryLoadCommentary = useCallback(async () => {
     if (dataMode !== 'live' || !selectedMatch) return;
+    const targetMatchId = selectedMatch.id;
+    const requestId = ++commentaryReqIdRef.current;
     setCommentaryLoading(true);
     setCommentaryError(null);
     try {
-      const res = await apiClient.getCommentary(selectedMatch.id, { limit: COMMENTARY_LIMIT });
-      setCommentaryByMatch((prev) => ({
-        ...prev,
-        [selectedMatch.id]: mergeCommentaryBySeq(prev[selectedMatch.id] ?? [], res.commentary),
-      }));
-      if (res.lastSeq > lastCommentarySeqRef.current) {
-        lastCommentarySeqRef.current = res.lastSeq;
+      const res = await apiClient.getCommentary(targetMatchId, { limit: COMMENTARY_LIMIT });
+      if (commentaryReqIdRef.current !== requestId || activeMatchIdRef.current !== targetMatchId) {
+        return;
       }
+      const ceiling = lastSeqRef.current;
+      setCommentaryByMatch((prev) => {
+        const reconciled = reconcileCommentarySnapshot({
+          existing: prev[targetMatchId] ?? [],
+          incoming: res.commentary,
+          matchId: targetMatchId,
+          serverLastSeq: res.lastSeq,
+          currentLastSeq: lastCommentarySeqRef.current,
+          maxBallSeq: ceiling,
+        });
+        lastCommentarySeqRef.current = reconciled.lastSeq;
+        return {
+          ...prev,
+          [targetMatchId]: reconciled.entries,
+        };
+      });
     } catch (err) {
-      if (!isAbortError(err)) {
+      if (
+        commentaryReqIdRef.current === requestId &&
+        activeMatchIdRef.current === targetMatchId &&
+        !isAbortError(err)
+      ) {
         setCommentaryError(
           isTimeoutError(err)
             ? 'Commentary took too long to load. Please retry.'
@@ -1186,7 +1219,9 @@ export function useMatchCentre() {
         );
       }
     } finally {
-      setCommentaryLoading(false);
+      if (commentaryReqIdRef.current === requestId) {
+        setCommentaryLoading(false);
+      }
     }
   }, [dataMode, selectedMatch]);
 
@@ -1377,21 +1412,32 @@ export function useMatchCentre() {
     [askHistoryByKey, dataMode, selectedMatch]
   );
 
-  const activeCommentary = useMemo(
-    () => (selectedMatch ? commentaryByMatch[selectedMatch.id] ?? [] : []),
-    [commentaryByMatch, selectedMatch]
-  );
+  const activeCommentary = useMemo(() => {
+    if (!selectedMatch) return [];
+    const raw = commentaryByMatch[selectedMatch.id] ?? [];
+    if (dataMode === 'preview') {
+      return mergeCommentaryBySeq([], raw, { matchId: selectedMatch.id });
+    }
+    const latestBallSeq =
+      activeBalls.length > 0 ? activeBalls[activeBalls.length - 1].seq : 0;
+    const maxBallSeq = Math.max(latestBallSeq, selectedMatch.lastSeq ?? 0);
+    return mergeCommentaryBySeq([], raw, {
+      matchId: selectedMatch.id,
+      maxBallSeq,
+      enforceMaxSeq: maxBallSeq > 0 || activeBalls.length === 0,
+    });
+  }, [commentaryByMatch, selectedMatch, dataMode, activeBalls]);
 
-  const commentaryPendingBallSeq = useMemo(() => {
-    if (dataMode !== 'live' || !selectedMatch || selectedMatch.id !== 'demo') return null;
-    if (activeBalls.length === 0) return null;
-    const latestBallSeq = activeBalls[activeBalls.length - 1].seq;
-    const latestCommentarySeq = activeCommentary.reduce(
-      (max, entry) => Math.max(max, entry.ballSeq),
-      0
-    );
-    return latestBallSeq > latestCommentarySeq ? latestBallSeq : null;
-  }, [dataMode, selectedMatch, activeBalls, activeCommentary]);
+  const commentaryPendingBallSeq = useMemo(
+    () =>
+      computePendingCommentaryBallSeq({
+        dataMode,
+        matchId: selectedMatch?.id,
+        activeBalls,
+        commentary: activeCommentary,
+      }),
+    [dataMode, selectedMatch, activeBalls, activeCommentary]
+  );
 
   return {
     dataMode,

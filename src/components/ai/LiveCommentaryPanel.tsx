@@ -1,4 +1,6 @@
+import { useMemo } from 'react';
 import { AlertCircle, Radio, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import { mergeCommentaryBySeq } from '../../domain/commentary';
 import type { LiveCommentaryRecord } from '../../types/contract';
 
 interface LiveCommentaryPanelProps {
@@ -14,6 +16,13 @@ function formatTimeLabel(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function formatContextLabel(entry: LiveCommentaryRecord): string {
+  if (entry.contextLabel && entry.contextLabel.trim()) {
+    return entry.contextLabel;
+  }
+  return entry.ballSeq > 0 ? `Over ${entry.overNumber + 1}` : 'Match note';
 }
 
 function SourceTag({ source }: { source: LiveCommentaryRecord['source'] }) {
@@ -36,6 +45,24 @@ function SourceTag({ source }: { source: LiveCommentaryRecord['source'] }) {
   );
 }
 
+function EntryMetaRow({ entry }: { entry: LiveCommentaryRecord }) {
+  const timeLabel = formatTimeLabel(entry.createdAt);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-500 font-mono">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+        <span>{entry.ballSeq > 0 ? `Ball #${entry.ballSeq}` : 'Demo note'}</span>
+        {entry.ballSeq > 0 && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span>Innings {entry.innings}</span>
+          </>
+        )}
+      </div>
+      {timeLabel && <span>{timeLabel}</span>}
+    </div>
+  );
+}
+
 export function LiveCommentaryPanel({
   items,
   loading,
@@ -44,8 +71,9 @@ export function LiveCommentaryPanel({
   dataMode,
   onRetry,
 }: LiveCommentaryPanelProps) {
-  const latest = items[0] ?? null;
-  const previous = items.slice(1, 15);
+  const orderedItems = useMemo(() => mergeCommentaryBySeq([], items), [items]);
+  const latest = orderedItems[0] ?? null;
+  const previous = orderedItems.slice(1, 15);
 
   return (
     <section
@@ -79,7 +107,10 @@ export function LiveCommentaryPanel({
             className="w-2 h-2 rounded-full bg-[#22C55E] animate-pulse shrink-0"
             aria-hidden="true"
           />
-          <span>Generating commentary for ball #{pendingBallSeq}…</span>
+          <span>
+            Generating commentary for ball #{pendingBallSeq}…
+            {latest ? ` Showing latest completed entry (#${latest.ballSeq}).` : ''}
+          </span>
         </div>
       )}
 
@@ -102,7 +133,7 @@ export function LiveCommentaryPanel({
         </div>
       )}
 
-      {loading && items.length === 0 ? (
+      {loading && orderedItems.length === 0 ? (
         <div role="status" aria-label="Loading commentary" className="space-y-2.5 animate-pulse">
           <div className="h-3 w-36 rounded bg-slate-800" />
           <div className="h-4 w-full rounded bg-slate-800" />
@@ -113,17 +144,14 @@ export function LiveCommentaryPanel({
           <article className="rounded-xl bg-[#0B0F17] border border-emerald-500/20 p-3.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-mono text-emerald-300">
-                {latest.contextLabel || `Over ${latest.overNumber + 1}`}
+                {formatContextLabel(latest)}
               </span>
               <SourceTag source={latest.source} />
             </div>
             <p className="text-sm text-slate-100 leading-relaxed max-w-prose">
               {latest.commentary}
             </p>
-            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 font-mono">
-              <span>{latest.ballSeq > 0 ? `Ball #${latest.ballSeq}` : 'Demo note'}</span>
-              <span>{formatTimeLabel(latest.createdAt)}</span>
-            </div>
+            <EntryMetaRow entry={latest} />
           </article>
 
           {previous.length > 0 && (
@@ -138,11 +166,12 @@ export function LiveCommentaryPanel({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-mono text-slate-300">
-                      {entry.contextLabel || `Ball #${entry.ballSeq}`}
+                      {formatContextLabel(entry)}
                     </span>
                     <SourceTag source={entry.source} />
                   </div>
                   <p className="text-xs text-slate-200 leading-relaxed">{entry.commentary}</p>
+                  <EntryMetaRow entry={entry} />
                 </article>
               ))}
             </div>
